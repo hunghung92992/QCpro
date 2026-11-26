@@ -21,23 +21,37 @@ class Department(HybridModel):
 
 # 3. Bảng Thiết bị (Instruments)
 class Device(HybridModel):
-    __tablename__ = "catalog_devices"
+    __tablename__ = "catalog_devices"  # ⚠️ LƯU Ý TÊN BẢNG LÀ catalog_devices
+
+    # --- THÔNG TIN CƠ BẢN ---
     name = Column(String(100), nullable=False)
     code = Column(String(50), nullable=True)
     model = Column(String(100), nullable=True)
     department_id = Column(String(36), ForeignKey("departments.id"), nullable=True)
     active = Column(Integer, default=1)
-
-    # --- CẤU HÌNH KẾT NỐI ---
-    connection_type = Column(String(20), default="NONE")  # LIS, RS232, TCPIP
-    protocol = Column(String(20), default="ASTM")
-    ip_address = Column(String(50), nullable=True)
-    ip_port = Column(Integer, nullable=True)
-    com_port = Column(String(20), nullable=True)
-
     note = Column(Text, nullable=True)
 
-    # Relationships
+    # --- CẤU HÌNH KẾT NỐI CHUNG ---
+    connection_type = Column(String(20), default="NONE")  # FILE, RS232, TCPIP...
+    protocol = Column(String(20), default="ASTM")
+    file_path = Column(String(255), nullable=True)  # Đường dẫn file kết quả
+
+    # --- CẤU HÌNH MẠNG (TCP/IP) ---
+    ip_address = Column(String(50), nullable=True)
+    ip_port = Column(Integer, nullable=True)
+
+    # --- CẤU HÌNH CỔNG COM (RS232) ---
+    com_port = Column(String(20), nullable=True)
+    baudrate = Column(Integer, nullable=True)  # Tốc độ baud
+    parity = Column(String(20), nullable=True)  # Chẵn lẻ (None, Even, Odd)
+    data_bits = Column(Integer, nullable=True)  # 7 hoặc 8
+    stop_bits = Column(Integer, nullable=True)  # 1 hoặc 2
+
+    # --- THÔNG TIN BẢO TRÌ ---
+    maintenance_cycle = Column(Integer, default=0)  # Chu kỳ bảo trì (ngày/tháng)
+    last_maintenance_date = Column(String(50), nullable=True)  # Ngày bảo trì gần nhất
+
+    # --- Relationships ---
     department = relationship("Department", back_populates="devices")
     test_maps = relationship("DeviceTestMap", back_populates="device", cascade="all, delete-orphan")
 
@@ -63,6 +77,8 @@ class User(HybridModel):
     is_active = Column(Integer, default=1)
 
     department = relationship("Department", back_populates="users")
+    # 👇 THÊM DÒNG NÀY ĐỂ CHỨA CHUỖI JSON PHÂN QUYỀN 👇
+    access_control = Column(Text, nullable=True)
 
 
 # 6. Bảng Audit Log
@@ -85,5 +101,9 @@ class DepartmentTest(HybridModel):
     test_name = Column(String(100))
     unit = Column(String(20))
     active = Column(Integer, default=1)
+
+    # 👇 ĐẢM BẢO CÓ ĐỦ 2 DÒNG NÀY 👇
+    data_type = Column(String(50))
+    method = Column(String(100))  # Thêm cột Phương pháp xét nghiệm
 
     department = relationship("Department", back_populates="tests")

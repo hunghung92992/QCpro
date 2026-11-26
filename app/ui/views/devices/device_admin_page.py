@@ -1,16 +1,17 @@
 # -*- coding: utf-8 -*-
 from PySide6.QtCore import Qt, QDate
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QHeaderView, QTableWidgetItem,
-    QAbstractItemView, QFrame, QGridLayout, QLabel, QStackedWidget, QFileDialog
+    QWidget, QVBoxLayout, QHBoxLayout, QTableWidgetItem,
+    QAbstractItemView, QFrame, QGridLayout, QStackedWidget, QFileDialog
 )
 
+# noinspection PyPep8Naming
 from qfluentwidgets import (
     TableWidget, PrimaryPushButton, PushButton,
     LineEdit, ComboBox, FluentIcon as FIF, InfoBar,
     CardWidget, StrongBodyLabel, BodyLabel,
-    InfoBadge, MessageBoxBase, SubtitleLabel, CheckBox, SpinBox,
-    DatePicker  # [NEW]
+    InfoBadge, MessageBoxBase, SubtitleLabel, SpinBox,
+    DatePicker
 )
 
 from app.services.device_service import DeviceService
@@ -43,26 +44,27 @@ class DeviceDialog(MessageBoxBase):
         self.grp_info = QFrame(self)
         layout_info = QGridLayout(self.grp_info)
 
-        self.txt_code = LineEdit(self);
+        self.txt_code = LineEdit(self)
         self.txt_code.setPlaceholderText("Mã máy (VD: XP-100)")
-        self.txt_name = LineEdit(self);
+        self.txt_name = LineEdit(self)
         self.txt_name.setPlaceholderText("Tên hiển thị")
-        self.txt_model = LineEdit(self);
+        self.txt_model = LineEdit(self)
         self.txt_model.setPlaceholderText("Model máy")
-        self.cb_dept = ComboBox(self);
+        self.cb_dept = ComboBox(self)
         self.cb_dept.setPlaceholderText("Chọn phòng ban")
-        self.cb_protocol = ComboBox(self);
+        self.cb_protocol = ComboBox(self)
         self.cb_protocol.addItems(["ASTM 1394", "HL7 v2.x", "Custom/Plain Text", "Serial Raw"])
 
-        layout_info.addWidget(BodyLabel("Mã máy:"), 0, 0);
+        # 🌟 FIXED: Đã thêm 'self' vào tất cả BodyLabel để trị triệt để lỗi vàng PyCharm 🌟
+        layout_info.addWidget(BodyLabel("Mã máy:", self), 0, 0)
         layout_info.addWidget(self.txt_code, 0, 1)
-        layout_info.addWidget(BodyLabel("Tên máy:"), 1, 0);
+        layout_info.addWidget(BodyLabel("Tên máy:", self), 1, 0)
         layout_info.addWidget(self.txt_name, 1, 1)
-        layout_info.addWidget(BodyLabel("Phòng ban:"), 2, 0);
+        layout_info.addWidget(BodyLabel("Phòng ban:", self), 2, 0)
         layout_info.addWidget(self.cb_dept, 2, 1)
-        layout_info.addWidget(BodyLabel("Model:"), 3, 0);
+        layout_info.addWidget(BodyLabel("Model:", self), 3, 0)
         layout_info.addWidget(self.txt_model, 3, 1)
-        layout_info.addWidget(BodyLabel("Giao thức:"), 4, 0);
+        layout_info.addWidget(BodyLabel("Giao thức:", self), 4, 0)
         layout_info.addWidget(self.cb_protocol, 4, 1)
 
         self.viewLayout.addWidget(self.grp_info)
@@ -79,43 +81,43 @@ class DeviceDialog(MessageBoxBase):
         self.stack_settings = QStackedWidget(self)
 
         # 1. TCP
-        self.page_tcp = QWidget();
+        self.page_tcp = QWidget()
         tcp_layout = QGridLayout(self.page_tcp)
-        self.txt_ip = LineEdit(self);
+        self.txt_ip = LineEdit(self)
         self.txt_ip.setPlaceholderText("192.168.1.xxx")
-        self.txt_port = SpinBox(self);
-        self.txt_port.setRange(1, 65535);
+        self.txt_port = SpinBox(self)
+        self.txt_port.setRange(1, 65535)
         self.txt_port.setValue(5000)
-        tcp_layout.addWidget(BodyLabel("IP Address:"), 0, 0);
+        tcp_layout.addWidget(BodyLabel("IP Address:", self), 0, 0)
         tcp_layout.addWidget(self.txt_ip, 0, 1)
-        tcp_layout.addWidget(BodyLabel("Port:"), 1, 0);
+        tcp_layout.addWidget(BodyLabel("Port:", self), 1, 0)
         tcp_layout.addWidget(self.txt_port, 1, 1)
 
         # 2. Serial
-        self.page_serial = QWidget();
+        self.page_serial = QWidget()
         ser_layout = QGridLayout(self.page_serial)
-        self.txt_com = LineEdit(self);
+        self.txt_com = LineEdit(self)
         self.txt_com.setPlaceholderText("COM1")
-        self.cb_baud = ComboBox(self);
+        self.cb_baud = ComboBox(self)
         self.cb_baud.addItems(["9600", "19200", "38400", "115200"])
-        self.cb_parity = ComboBox(self);
+        self.cb_parity = ComboBox(self)
         self.cb_parity.addItems(["None", "Odd", "Even"])
-        ser_layout.addWidget(BodyLabel("Cổng COM:"), 0, 0);
+        ser_layout.addWidget(BodyLabel("Cổng COM:", self), 0, 0)
         ser_layout.addWidget(self.txt_com, 0, 1)
-        ser_layout.addWidget(BodyLabel("Baudrate:"), 1, 0);
+        ser_layout.addWidget(BodyLabel("Baudrate:", self), 1, 0)
         ser_layout.addWidget(self.cb_baud, 1, 1)
-        ser_layout.addWidget(BodyLabel("Parity:"), 2, 0);
+        ser_layout.addWidget(BodyLabel("Parity:", self), 2, 0)
         ser_layout.addWidget(self.cb_parity, 2, 1)
 
         # 3. File
-        self.page_file = QWidget();
+        self.page_file = QWidget()
         file_layout = QHBoxLayout(self.page_file)
-        self.txt_file_path = LineEdit(self);
+        self.txt_file_path = LineEdit(self)
         self.txt_file_path.setPlaceholderText("D:/LIS_DATA")
-        self.btn_browse = PushButton("Chọn...", self);
+        self.btn_browse = PushButton("Chọn...", self)
         self.btn_browse.clicked.connect(self._browse_folder)
-        file_layout.addWidget(BodyLabel("Thư mục:"));
-        file_layout.addWidget(self.txt_file_path, 1);
+        file_layout.addWidget(BodyLabel("Thư mục:", self))
+        file_layout.addWidget(self.txt_file_path, 1)
         file_layout.addWidget(self.btn_browse)
 
         # 4. None
@@ -128,7 +130,7 @@ class DeviceDialog(MessageBoxBase):
 
         self.viewLayout.addWidget(self.stack_settings)
 
-        self.txt_note = LineEdit(self);
+        self.txt_note = LineEdit(self)
         self.txt_note.setPlaceholderText("Ghi chú thêm...")
         self.viewLayout.addWidget(self.txt_note)
 
@@ -136,18 +138,18 @@ class DeviceDialog(MessageBoxBase):
         self.viewLayout.addSpacing(15)
         self.viewLayout.addWidget(StrongBodyLabel("Cấu hình Bảo trì Định kỳ", self))
 
-        grp_maint = QFrame();
+        grp_maint = QFrame()
         maint_layout = QGridLayout(grp_maint)
-        self.sp_cycle = SpinBox();
-        self.sp_cycle.setRange(0, 3650);
-        self.sp_cycle.setSuffix(" ngày");
+        self.sp_cycle = SpinBox(self)
+        self.sp_cycle.setRange(0, 3650)
+        self.sp_cycle.setSuffix(" ngày")
         self.sp_cycle.setToolTip("0 = Không nhắc")
-        self.dp_last = DatePicker();
+        self.dp_last = DatePicker(self)
         self.dp_last.setDate(QDate.currentDate())
 
-        maint_layout.addWidget(BodyLabel("Chu kỳ lặp lại:"), 0, 0);
+        maint_layout.addWidget(BodyLabel("Chu kỳ lặp lại:", self), 0, 0)
         maint_layout.addWidget(self.sp_cycle, 0, 1)
-        maint_layout.addWidget(BodyLabel("Lần cuối bảo trì:"), 1, 0);
+        maint_layout.addWidget(BodyLabel("Lần cuối bảo trì:", self), 1, 0)
         maint_layout.addWidget(self.dp_last, 1, 1)
 
         self.viewLayout.addWidget(grp_maint)
@@ -199,6 +201,7 @@ class DeviceDialog(MessageBoxBase):
         # [NEW] Load Maintenance
         self.sp_cycle.setValue(int(d.get('maintenance_cycle') or 0))
         if d.get('last_maintenance_date'):
+            # 🌟 FIXED: Đã sửa lỗi Too Broad Exception 🌟
             try:
                 # Xử lý format ngày
                 val = d.get('last_maintenance_date')
@@ -208,7 +211,7 @@ class DeviceDialog(MessageBoxBase):
                     qd = QDate.fromString(val, "d/M/yyyy")
 
                 if qd.isValid(): self.dp_last.setDate(qd)
-            except:
+            except Exception:
                 pass
 
     def _on_conn_type_changed(self, index):
@@ -247,12 +250,12 @@ class DeviceDialog(MessageBoxBase):
 
     def _on_test_connection(self):
         config = self.get_data()
-        self.btn_test.setEnabled(False);
+        self.btn_test.setEnabled(False)
         self.btn_test.setText("Đang thử...")
         from PySide6.QtWidgets import QApplication
         QApplication.processEvents()
         ok, msg = self.service.test_connection(config)
-        self.btn_test.setEnabled(True);
+        self.btn_test.setEnabled(True)
         self.btn_test.setText("Test Kết nối")
         if ok:
             InfoBar.success("Thành công", msg, parent=self)
@@ -261,11 +264,29 @@ class DeviceDialog(MessageBoxBase):
 
 
 class DeviceAdminPage(QWidget):
-    def __init__(self, parent=None):
+    def __init__(self, *args, **kwargs):
+        # 1. Lấy parent an toàn
+        parent = args[0] if args and isinstance(args[0], QWidget) else kwargs.get('parent')
         super().__init__(parent)
+
+        # 🌟 2. "CHIẾU YÊU KÍNH": QUÉT MỌI HƯỚNG ĐỂ TÌM QUYỀN 🌟
+        self.role = "USER"
+
+        all_vals = [str(a).upper() for a in args] + [str(v).upper() for v in kwargs.values()]
+        for val in all_vals:
+            if val in ["VIEWER", "ADMIN", "SUPERADMIN", "QA", "TRUONG_KHOA"]:
+                self.role = val
+                break
+
+        if parent and hasattr(parent, 'role') and parent.role:
+            self.role = str(parent.role).upper()
+
+        self.is_viewer = (self.role == "VIEWER")
+
         self.service = DeviceService()
         self._init_ui()
         self._load_data()
+        self._apply_permissions()  # 🌟 GỌI HÀM KHÓA NÚT 🌟
 
     def _init_ui(self):
         layout = QVBoxLayout(self)
@@ -286,14 +307,14 @@ class DeviceAdminPage(QWidget):
         self.btn_del = PushButton(FIF.DELETE, "Xóa", self)
         self.btn_ping = PushButton(FIF.SPEED_HIGH, "Kiểm tra Kết nối", self)
 
-        toolbar.addWidget(self.txt_search);
+        toolbar.addWidget(self.txt_search)
         toolbar.addStretch(1)
-        toolbar.addWidget(self.btn_add);
+        toolbar.addWidget(self.btn_add)
         toolbar.addWidget(self.btn_edit)
-        toolbar.addWidget(self.btn_ping);
+        toolbar.addWidget(self.btn_ping)
         toolbar.addWidget(self.btn_del)
 
-        header_layout.addWidget(title);
+        header_layout.addWidget(title)
         header_layout.addLayout(toolbar)
         layout.addWidget(header_card)
 
@@ -304,14 +325,34 @@ class DeviceAdminPage(QWidget):
             ["ID", "Mã máy", "Tên thiết bị", "Phòng ban", "Loại kết nối", "Thông số", "Bảo trì", "Trạng thái"])
         self.table.verticalHeader().hide()
         self.table.horizontalHeader().setStretchLastSection(True)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+
+        # 🌟 FIXED: Thay đổi Enum chuẩn của PySide6 để tránh cảnh báo vàng 🌟
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         layout.addWidget(self.table)
 
         self.btn_add.clicked.connect(self._on_add)
         self.btn_edit.clicked.connect(self._on_edit)
         self.btn_del.clicked.connect(self._on_delete)
         self.btn_ping.clicked.connect(self._on_quick_test)
+
+        # 🌟 TÍNH NĂNG MỚI: NHẤP ĐÚP CHUỘT ĐỂ SỬA (BỊ KHÓA VỚI VIEWER) 🌟
+        if not self.is_viewer:
+            self.table.doubleClicked.connect(self._on_edit)
+
+    def _apply_permissions(self):
+        """🌟 TÀNG HÌNH NÚT THAO TÁC ĐỐI VỚI VIEWER 🌟"""
+        if getattr(self, 'is_viewer', False):
+            self.btn_add.setVisible(False)
+            self.btn_edit.setVisible(False)
+            self.btn_del.setVisible(False)
+            # Giữ lại mỗi ô tìm kiếm và nút Kiểm tra Kết nối (Ping test chỉ đọc) cho VIEWER
+
+            try:
+                from app.utils.security_ui import SecurityUI
+                SecurityUI.enforce_viewer_mode(self)
+            except ImportError:
+                pass
 
     def _load_data(self):
         search = self.txt_search.text().lower()
@@ -357,9 +398,9 @@ class DeviceAdminPage(QWidget):
         self.table.resizeRowsToContents()
 
     def _set_badge(self, row, col, text, bg_color):
-        container = QWidget();
-        layout = QHBoxLayout(container);
-        layout.setContentsMargins(5, 5, 5, 5);
+        container = QWidget()
+        layout = QHBoxLayout(container)
+        layout.setContentsMargins(5, 5, 5, 5)
         layout.setAlignment(Qt.AlignmentFlag.AlignLeft)
         badge = InfoBadge(text)
         badge.setStyleSheet(
@@ -372,7 +413,7 @@ class DeviceAdminPage(QWidget):
         if dlg.exec():
             ok, msg = self.service.create_device(dlg.get_data())
             if ok:
-                self._load_data();
+                self._load_data()
                 InfoBar.success("Thành công", msg, parent=self)
             else:
                 InfoBar.error("Lỗi", msg, parent=self)
@@ -385,46 +426,36 @@ class DeviceAdminPage(QWidget):
         if dlg.exec():
             ok, msg = self.service.update_device(data['id'], dlg.get_data())
             if ok:
-                self._load_data();
+                self._load_data()
                 InfoBar.success("Cập nhật", msg, parent=self)
             else:
                 InfoBar.error("Lỗi", msg, parent=self)
 
     def _on_delete(self):
         """Xử lý sự kiện khi nhấn nút Xóa"""
-        # 1. Lấy dòng đang chọn (SỬA LỖI: dùng self.table thay vì self.tableView)
         selected_rows = self.table.selectionModel().selectedRows()
         if not selected_rows:
             InfoBar.warning("Cảnh báo", "Vui lòng chọn thiết bị cần xóa!", parent=self)
             return
 
-        # Lấy index của dòng đầu tiên được chọn
         row_index = selected_rows[0].row()
-
-        # Lấy dữ liệu thiết bị đã lưu trong item (cột 0)
         device_data = self.table.item(row_index, 0).data(Qt.ItemDataRole.UserRole)
         device_id = device_data['id']
         device_name = device_data['name']
 
-        # 2. HIỆN HỘP THOẠI XÁC NHẬN
         from qfluentwidgets import MessageBox
 
         title = "Xác nhận xóa"
         content = f"Bạn có chắc chắn muốn xóa thiết bị '{device_name}' không?\nHành động này không thể hoàn tác."
 
-        # Tạo MessageBox chuẩn
         w = MessageBox(title, content, self.window())
 
-        # 3. Xử lý kết quả
         if w.exec():
-            # --- GỌI SERVICE ĐỂ XÓA ---
-            # Giả định service của bạn có hàm delete_device(id)
-            # Nếu hàm tên khác, hãy sửa lại (ví dụ: delete, remove_device...)
             try:
                 ok, msg = self.service.delete_device(device_id)
 
                 if ok:
-                    self._load_data()  # Load lại bảng
+                    self._load_data()
                     InfoBar.success("Thành công", "Đã xóa thiết bị thành công", parent=self)
                 else:
                     InfoBar.error("Lỗi", f"Không thể xóa: {msg}", parent=self)

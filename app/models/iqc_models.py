@@ -62,7 +62,9 @@ class IQCResult(HybridModel):
 
     # Relationship
     run = relationship("IQCRun", back_populates="results")
-
+# 👇 CHỈ CẦN THÊM DÒNG NÀY VÀO TRONG CLASS 👇
+    unit = Column(String(50), nullable=True)
+    is_active = Column(Integer, default=1)
 
 # 3. Bảng Device Message (Hộp đen lưu trữ dữ liệu thô từ máy)
 class DeviceMessage(HybridModel):

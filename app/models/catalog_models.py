@@ -45,6 +45,13 @@ class CatalogAnalyte(HybridModel):
     # Khóa ngoại liên kết với bảng Lô
     lot_id = Column(String(36), ForeignKey("catalog_lots.id"), nullable=False)
 
+    # 👇 BỔ SUNG ĐẦY ĐỦ CÁC CỘT ĐỂ KHỚP VỚI CATALOG_SERVICE 👇
+    level = Column(String(50), nullable=True)             # Fix lỗi ở ảnh 2 (Thêm Analyte)
+    department = Column(String(100), nullable=True)       # Phục vụ tính năng Clone
+    category = Column(String(50), nullable=True)          # Phục vụ tính năng Clone
+    data_type = Column(String(20), default="Quant")       # Phục vụ tính năng Clone
+    reference_range = Column(String(100), nullable=True)  # Phục vụ tính năng Clone
+
     test_code = Column(String(50), nullable=False, index=True)
     test_name = Column(String(100))
 

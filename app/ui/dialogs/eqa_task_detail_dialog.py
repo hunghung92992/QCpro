@@ -2,7 +2,10 @@
 """
 app/features/eqa/eqa_task_detail_dialog.py
 Dialog quản lý chi tiết Task EQA (Task Log, Notes, Status updates).
-(CONVERTED TO FLUENT UI - LOGIC PRESERVED)
+(CONVERTED TO FLUENT UI - SYNC WITH MAIN TABLE & BULLETPROOF COMBOBOX FIX)
+CẬP NHẬT:
+1. Thêm lệnh self.accept() để kích hoạt tự động làm mới bảng ở màn hình chính.
+2. Fix triệt để lỗi "None" khi cập nhật trạng thái (Bỏ qua currentData, dùng Text Mapping).
 """
 from __future__ import annotations
 from typing import Optional, Dict, Any, List
@@ -42,10 +45,10 @@ class EQATaskDetailDialog(QDialog):
     """
 
     def __init__(self, parent: QWidget, eqa_service: EQAService, auth_service: AuthService, audit_service: AuditService,
-                 task_id: int, current_username: str):
+                 task_id: str, current_username: str):
         super().__init__(parent)
         self.setWindowTitle(f"Chi tiết Task EQA ID: {task_id}")
-        self.resize(1000, 700)  # Tăng size chút để hiển thị đẹp hơn
+        self.resize(1000, 700)
 
         self.eqa_service = eqa_service
         self.auth_service = auth_service
@@ -132,19 +135,21 @@ class EQATaskDetailDialog(QDialog):
                 return
 
             data = self._task_data
-            # Dùng HTML basic cho BodyLabel (nếu hỗ trợ) hoặc text thường
-            # BodyLabel hỗ trợ RichText cơ bản
+
+            # Gán nhãn trạng thái tiếng Việt
+            st_code = data.get('status') or "NEW"
+            st_label = next((l for c, l in VN_STATUS if c == st_code), "Mới tạo")
+
             summary_text = (
                 f"Chương trình: {data.get('provider_name')} - {data.get('program_name')}\n"
-                f"Đợt: {data.get('year')}-{data.get('round_no')} | Mẫu: {data.get('sample_plan')}\n"
-                f"Giao cho: {data.get('assigned_to')} | Hạn nộp: {data.get('due_date')}\n"
-                f"Trạng thái hiện tại: {data.get('status')}"
+                f"Đợt: {data.get('round_no')}/{data.get('year')} | Mẫu: {data.get('sample_code')}\n"
+                f"Giao cho: {data.get('assigned_to')} | Hạn nộp: {data.get('deadline')}\n"
+                f"Trạng thái hiện tại: {st_label}"
             )
             self.lbl_summary.setText(summary_text)
 
-            # Đồng bộ ComboBox với trạng thái hiện tại
-            current_status_code = data.get('status')
-            idx = self.cb_status_update.findData(current_status_code)
+            # 🌟 FIX BẬC 1: Dùng Text để tìm kiếm thay vì Data để chống lỗi Fluent UI 🌟
+            idx = self.cb_status_update.findText(st_label)
             if idx >= 0: self.cb_status_update.setCurrentIndex(idx)
 
         except Exception as e:
@@ -175,7 +180,10 @@ class EQATaskDetailDialog(QDialog):
         """Ghi Log và cập nhật trạng thái Task."""
         if not self._task_data: return
 
-        new_status_code = self.cb_status_update.currentData()
+        # 🌟 FIX BẬC 2: Đọc Text và tự tra từ điển để lấy Code (Chống lỗi None) 🌟
+        status_text = self.cb_status_update.currentText()
+        new_status_code = next((code for code, label in VN_STATUS if label == status_text), "NEW")
+
         note = self.txt_log_note.text().strip()
 
         if not note and new_status_code != self._task_data.get('status'):
@@ -183,13 +191,13 @@ class EQATaskDetailDialog(QDialog):
             return
 
         try:
-            old_status = self._task_data.get('status')
+            old_status = self._task_data.get('status') or "NEW"
 
             # 1. Ghi Log Hành động
             self.eqa_service.log_task_action(
                 task_id=self.task_id,
                 actor=self.current_username,
-                action=f"STATUS_CHANGE_FROM_{old_status}_TO_{new_status_code}",
+                action=f"CHUYỂN TRẠNG THÁI: {old_status} ➔ {new_status_code}",
                 note=note
             )
 
@@ -199,12 +207,14 @@ class EQATaskDetailDialog(QDialog):
                 new_status=new_status_code
             )
 
-            InfoBar.success("Thành công", f"Đã cập nhật trạng thái Task ID {self.task_id} thành {new_status_code}.",
-                            parent=self)
+            InfoBar.success("Thành công", f"Đã cập nhật trạng thái Task thành: {status_text}.", parent=self)
 
-            # Tải lại để cập nhật summary và log
+            # 3. Tải lại để cập nhật summary và log
             self._load_data()
             self.txt_log_note.clear()
+
+            # Gửi tín hiệu Accept để bảng ở màn hình chính Reload
+            self.accept()
 
         except Exception as e:
             QMessageBox.critical(self, "Lỗi cập nhật", f"Không thể cập nhật trạng thái Task: {e}")

@@ -29,9 +29,9 @@ class IQCRepository:
         # Repository này tự quản lý kết nối để đảm bảo schema
         # (Không dùng get_db_connection() chung vì nó không chạy ensure_min_schema)
 
-        # Lấy DB path từ config (thay vì tự đoán)
-        from app.core.config import config_loader
-        db_path = config_loader.get_db_path()
+        # 🌟 FIXED: Dùng PathManager chuẩn của dự án thay vì config_loader
+        from app.core.path_manager import PathManager
+        db_path = PathManager.get_db_path()
 
         if not db_path:
             raise ValueError("IQCRepository: db_path không được cấu hình.")

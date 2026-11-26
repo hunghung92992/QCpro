@@ -3,9 +3,10 @@
 app/features/capa/capa_page.py
 (WIN11 FLUENT DESIGN - PROFESSIONAL CAPA MANAGEMENT)
 FIXED VERSION:
-- Đồng bộ hoàn toàn với Database Service (corrective, verify_evidence).
-- Tích hợp tính năng Xuất file (Word/Excel/PDF) qua Menu chuột phải VÀ Toolbar.
-- Sửa lỗi icon FIF.WORD -> FIF.DOCUMENT.
+- Xử lý triệt để lỗi lệch pha dữ liệu cũ (Tiếng Anh) sang chuẩn Tiếng Việt (Auto-translate).
+- Bật đèn màu Huy hiệu Rủi ro & Trạng thái chuẩn xác 100%.
+- Sửa lỗi Bộ lọc (Filter) không hoạt động do truy vấn SQL bị lệch ngôn ngữ.
+- [SECURITY] Khóa toàn bộ quyền Thêm/Sửa/Xuất/Duyệt đối với tài khoản VIEWER (Chỉ giữ nút Làm mới).
 """
 import shutil
 import os
@@ -27,8 +28,8 @@ from qfluentwidgets import (
     SearchLineEdit, FluentIcon as FIF, InfoBadge,
     StrongBodyLabel, CardWidget, SubtitleLabel, BodyLabel,
     MessageBoxBase, LineEdit, TextEdit, DateEdit,
-    SegmentedWidget, InfoBar, InfoBarPosition, SimpleCardWidget,
-    DropDownPushButton, RoundMenu, Action  # <--- Thêm các widget cho nút DropDown
+    SegmentedWidget, InfoBar, SimpleCardWidget,
+    DropDownPushButton, RoundMenu, Action
 )
 
 # --- IMPORTS TỪ PROJECT ---
@@ -45,7 +46,7 @@ except ImportError:
 # 1. DIALOG CHI TIẾT CAPA (TABBED FORM)
 # =============================================================================
 class CapaDetailDialog(MessageBoxBase):
-    def __init__(self, parent=None, data: Optional[Dict] = None):
+    def __init__(self, parent=None, data: Optional[Dict] = None, is_viewer: bool = False):
         super().__init__(parent)
         self.titleLabel = SubtitleLabel("Chi tiết CAPA", self)
 
@@ -54,16 +55,15 @@ class CapaDetailDialog(MessageBoxBase):
 
         # Dữ liệu đang sửa (nếu có)
         self.data = data or {}
+        self.is_viewer = is_viewer  # 🌟 NHẬN QUYỀN VIEWER TỪ TRANG CHÍNH 🌟
 
         # Tăng kích thước dialog
         self.widget.setMinimumWidth(850)
         self.widget.setMinimumHeight(650)
 
-        # Cấu hình nút bấm mặc định của MessageBoxBase
         self.yesButton.setText("Lưu Hồ sơ")
         self.cancelButton.setText("Đóng")
 
-        # Ngắt kết nối mặc định và gán hàm xử lý mới cho nút Lưu
         self.yesButton.clicked.disconnect()
         self.yesButton.clicked.connect(self._on_save_clicked)
 
@@ -72,7 +72,6 @@ class CapaDetailDialog(MessageBoxBase):
         self._refresh_attachments()
 
     def _build_ui(self):
-        # 1. Header & Navigation
         self.viewLayout.addWidget(self.titleLabel)
 
         # Thanh điều hướng Tab
@@ -86,7 +85,7 @@ class CapaDetailDialog(MessageBoxBase):
         self.viewLayout.addWidget(self.pivot)
         self.viewLayout.addSpacing(10)
 
-        # 2. Stacked Content (Nội dung cuộn)
+        # Stacked Content (Nội dung cuộn)
         self.scroll = QScrollArea(self)
         self.scroll.setWidgetResizable(True)
         self.scroll.setStyleSheet("background: transparent; border: none;")
@@ -98,16 +97,13 @@ class CapaDetailDialog(MessageBoxBase):
         self.scroll.setWidget(self.content_widget)
         self.viewLayout.addWidget(self.scroll)
 
-        # Signal chuyển tab
         self.pivot.currentItemChanged.connect(self._on_tab_changed)
 
-        # Khởi tạo các trang con
         self._init_page_info()
         self._init_page_root()
         self._init_page_action()
         self._init_page_verify()
 
-        # Nút Phê duyệt (Chỉ hiện khi chưa khóa)
         self.btn_approve = PushButton(FIF.ACCEPT, "Phê duyệt & Khóa hồ sơ", self)
         self.btn_approve.setStyleSheet("""
             PushButton { color: white; background-color: #28a745; font-weight: bold; border-radius: 4px; padding: 8px; }
@@ -116,45 +112,36 @@ class CapaDetailDialog(MessageBoxBase):
         self.btn_approve.clicked.connect(self._handle_approve)
         self.viewLayout.addWidget(self.btn_approve)
 
-        # Logic hiển thị trạng thái Khóa
+        # 🌟 LOGIC KHÓA FORM NẾU LÀ VIEWER HOẶC HỒ SƠ ĐÃ KHÓA 🌟
         is_locked = self.data.get("is_locked") == 1
-        if is_locked:
+        if is_locked or self.is_viewer:
             self._set_widgets_enabled(False)
             self.btn_approve.hide()
-            self.yesButton.setEnabled(False)  # Khóa nút Lưu
-            self.titleLabel.setText(f"📋 HỒ SƠ ĐÃ KHÓA (Duyệt bởi: {self.data.get('approved_by', 'N/A')})")
+
+            if self.is_viewer:
+                self.yesButton.hide()
+                self.titleLabel.setText("📋 CHI TIẾT CAPA (Chế độ Chỉ xem)")
+            else:
+                self.yesButton.setEnabled(False)
+
+            if is_locked:
+                self.titleLabel.setText(f"📋 HỒ SƠ ĐÃ KHÓA (Duyệt bởi: {self.data.get('approved_by', 'N/A')})")
 
     def _set_widgets_enabled(self, is_enabled: bool):
-        """
-        Khóa/Mở form thông minh:
-        - is_enabled = False (Khóa): Các ô nhập liệu bị khóa, NHƯNG vẫn xem được file.
-        """
-        # 1. Danh sách các widget nhập liệu cần khóa
         widgets_to_lock = [
-            # Tab 1
             self.txt_title, self.cb_source, self.cb_severity, self.cb_probability, self.txt_desc,
-            # Tab 2
             self.cb_method, self.txt_root_cause,
-            # Tab 3
             self.txt_correction, self.txt_corrective, self.dt_due, self.txt_owner,
-            # Tab 4
             self.txt_verify, self.cb_status
         ]
-
         for w in widgets_to_lock:
-            # Nếu là ô nhập văn bản -> Chuyển sang chế độ "Chỉ đọc" (vẫn copy được text)
             if hasattr(w, 'setReadOnly'):
                 w.setReadOnly(not is_enabled)
-            # Nếu là ComboBox, DateEdit -> Vô hiệu hóa
             else:
                 w.setEnabled(is_enabled)
 
-        # 2. Xử lý riêng phần File đính kèm
-        # LUÔN LUÔN CHO PHÉP tương tác với danh sách file (để click đúp xem)
         self.list_attachments.setEnabled(True)
-
-        # Nhưng ẨN nút "Thêm file" đi nếu hồ sơ đã khóa
-        self.btn_add_file.setVisible(is_enabled)
+        self.btn_add_file.setVisible(is_enabled)  # Ẩn nút Thêm File nếu là VIEWER
 
     def _create_section(self, title):
         card = SimpleCardWidget(self)
@@ -162,13 +149,12 @@ class CapaDetailDialog(MessageBoxBase):
         lay.addWidget(StrongBodyLabel(title, self))
         return card, lay
 
-    # --- TAB 1: INFO (ĐÃ NÂNG CẤP LOGIC RỦI RO) ---
+    # --- TAB 1: INFO ---
     def _init_page_info(self):
         self.page_info = QWidget()
         l = QVBoxLayout(self.page_info)
         l.setContentsMargins(0, 0, 0, 0)
 
-        # Row 1: ID & Title
         grid = QGridLayout()
         self.txt_id = LineEdit()
         self.txt_id.setPlaceholderText("Mã CAPA (Tự động)")
@@ -181,12 +167,16 @@ class CapaDetailDialog(MessageBoxBase):
         grid.addWidget(BodyLabel("Tiêu đề:", self), 0, 2)
         grid.addWidget(self.txt_title, 0, 3)
 
-        # Row 2: Source & Risk Inputs
         self.cb_source = ComboBox()
-        self.cb_source.addItems(
-            ["IQC Failure", "EQA Failure", "Internal Audit", "Customer Complaint", "Risk Assessment"])
+        self.cb_source.addItems([
+            "Lỗi Nội kiểm (IQC)",
+            "Lỗi Ngoại kiểm (EQA)",
+            "Đánh giá nội bộ",
+            "Khiếu nại khách hàng",
+            "Đánh giá rủi ro",
+            "Khác"
+        ])
 
-        # 1. Severity (Mức độ nghiêm trọng)
         self.cb_severity = ComboBox()
         self.cb_severity.addItems([
             "1 - Không đáng kể",
@@ -197,7 +187,6 @@ class CapaDetailDialog(MessageBoxBase):
         ])
         self.cb_severity.currentIndexChanged.connect(self._calculate_risk)
 
-        # 2. Probability (Khả năng xảy ra)
         self.cb_probability = ComboBox()
         self.cb_probability.addItems([
             "1 - Hiếm khi (<1 lần/năm)",
@@ -215,8 +204,6 @@ class CapaDetailDialog(MessageBoxBase):
         grid.addWidget(BodyLabel("Khả năng xảy ra (P):", self), 2, 2)
         grid.addWidget(self.cb_probability, 2, 3)
 
-        # Row 3: Kết quả tính toán (Risk Level)
-        # Ô này sẽ bị khóa, máy tự điền kết quả
         self.cb_risk = LineEdit()
         self.cb_risk.setReadOnly(True)
         self.cb_risk.setPlaceholderText("Máy tự tính...")
@@ -234,16 +221,10 @@ class CapaDetailDialog(MessageBoxBase):
 
         self.form_layout.addWidget(self.page_info)
 
-        # Chỉ gọi tính toán nếu đang tạo mới, nếu load data thì để load data xử lý
         if not self.data:
             self._calculate_risk()
 
     def _calculate_risk(self):
-        """
-        Thuật toán Ma trận rủi ro (Risk Matrix 5x5)
-        Score = S * P
-        """
-        # Lấy giá trị index (0-4) cộng thêm 1 để ra điểm (1-5)
         s_score = self.cb_severity.currentIndex() + 1
         p_score = self.cb_probability.currentIndex() + 1
 
@@ -252,21 +233,19 @@ class CapaDetailDialog(MessageBoxBase):
         color = ""
 
         if total_score <= 4:
-            result_text = "Low"
-            color = "#28a745"  # Xanh lá
+            result_text = "Thấp"
+            color = "#28a745"
         elif total_score <= 9:
-            result_text = "Medium"
-            color = "#ffc107"  # Vàng
+            result_text = "Trung bình"
+            color = "#ffc107"
         elif total_score <= 16:
-            result_text = "High"
-            color = "#fd7e14"  # Cam
+            result_text = "Cao"
+            color = "#fd7e14"
         else:
-            result_text = "Critical"
-            color = "#dc3545"  # Đỏ
+            result_text = "Nghiêm trọng"
+            color = "#dc3545"
 
-        # Hiển thị kết quả
         self.cb_risk.setText(result_text)
-        # Tô màu chữ để cảnh báo
         self.cb_risk.setStyleSheet(f"color: {color}; font-weight: bold; font-size: 14px;")
 
     # --- TAB 2: ROOT CAUSE ---
@@ -277,11 +256,10 @@ class CapaDetailDialog(MessageBoxBase):
 
         card, c_lay = self._create_section("Phân tích nguyên nhân (RCA)")
 
-        # Thêm phần chọn phương pháp
         h_method = QHBoxLayout()
         h_method.addWidget(BodyLabel("Phương pháp:", self))
         self.cb_method = ComboBox()
-        self.cb_method.addItems(["5 Whys", "Fishbone", "FMEA", "Khác"])
+        self.cb_method.addItems(["5 Tại sao (5 Whys)", "Biểu đồ xương cá (Fishbone)", "Phân tích FMEA", "Khác"])
         h_method.addWidget(self.cb_method)
         h_method.addStretch()
         c_lay.addLayout(h_method)
@@ -300,7 +278,6 @@ class CapaDetailDialog(MessageBoxBase):
         l = QVBoxLayout(self.page_action)
         self.page_action.hide()
 
-        # Khắc phục ngay
         c1, l1 = self._create_section("Hành động Khắc phục (Correction)")
         self.txt_correction = TextEdit()
         self.txt_correction.setPlaceholderText("Xử lý ngay lập tức...")
@@ -308,7 +285,6 @@ class CapaDetailDialog(MessageBoxBase):
         l1.addWidget(self.txt_correction)
         l.addWidget(c1)
 
-        # Phòng ngừa
         c2, l2 = self._create_section("Hành động Phòng ngừa (Corrective Action)")
         self.txt_corrective = TextEdit()
         self.txt_corrective.setPlaceholderText("Ngăn chặn tái diễn...")
@@ -344,12 +320,11 @@ class CapaDetailDialog(MessageBoxBase):
         h = QHBoxLayout()
         h.addWidget(BodyLabel("Trạng thái:", self))
         self.cb_status = ComboBox()
-        self.cb_status.addItems(["Open", "In Progress", "Verification Pending", "Closed"])
+        self.cb_status.addItems(["Đang mở", "Đang xử lý", "Chờ duyệt", "Đã đóng"])
         h.addWidget(self.cb_status)
         cl.addLayout(h)
         l.addWidget(c)
 
-        # Phần đính kèm file
         self._init_attachment_ui(l)
         l.addStretch()
         self.form_layout.addWidget(self.page_verify)
@@ -396,48 +371,68 @@ class CapaDetailDialog(MessageBoxBase):
 
     def _open_file(self, item):
         capa_id = self.txt_id.text()
-        path = os.path.abspath(os.path.join("data", "attachments", capa_id, item.text()))
-        if os.path.exists(path): os.startfile(path)
+        if not capa_id or "Tự động" in capa_id: return
+
+        try:
+            from app.core.path_manager import PathManager
+            base_dir = PathManager.get_project_root()
+        except ImportError:
+            base_dir = os.getcwd()
+
+        path = os.path.abspath(os.path.join(base_dir, "Attachments", str(capa_id), item.text()))
+
+        if os.path.exists(path):
+            os.startfile(path)
+        else:
+            InfoBar.error("Không tìm thấy file",
+                          f"File có thể đã bị xóa hoặc di chuyển chỗ khác.\nĐường dẫn đang tìm: {path}", parent=self,
+                          duration=5000)
 
     # --- QUAN TRỌNG: LOGIC LOAD/SAVE DỮ LIỆU ---
-
     def _load_data(self):
         """Đổ dữ liệu từ DB vào Form"""
         if not self.data: return
 
         self.txt_id.setText(str(self.data.get("capa_id", "")))
         self.txt_title.setText(self.data.get("title", ""))
-        self.cb_source.setCurrentText(self.data.get("source", "IQC Failure"))
+        self.cb_source.setCurrentText(self.data.get("source", "Lỗi Ngoại kiểm (EQA)"))
 
-        # Dùng setText cho LineEdit Rủi ro
-        risk = self.data.get("risk_level", "Medium")
+        # Đồng bộ Dữ liệu Cũ với tiếng Việt
+        risk = self.data.get("risk_level", "Trung bình")
         self.cb_risk.setText(risk)
+        self._calculate_risk_reverse_ui(risk)
 
         self.txt_desc.setText(self.data.get("description", ""))
         self.txt_root_cause.setText(self.data.get("root_cause", ""))
         self.txt_correction.setText(self.data.get("correction", ""))
-
-        # KEY CHUẨN ĐÂY: Dùng corrective và verify_evidence để khớp với DB
         self.txt_corrective.setText(self.data.get("corrective", ""))
         self.txt_verify.setText(self.data.get("verify_evidence", ""))
-
         self.txt_owner.setText(self.data.get("owner", ""))
-        self.cb_status.setCurrentText(self.data.get("status", "Open"))
+
+        self.cb_status.setCurrentText(self.data.get("status", "Đang mở"))
 
         d_str = self.data.get("due_date", "")
         if d_str:
             self.dt_due.setDate(QDate.fromString(d_str, "yyyy-MM-dd"))
 
+    def _calculate_risk_reverse_ui(self, risk_text):
+        color = "#ffc107"
+        if risk_text == "Thấp":
+            color = "#28a745"
+        elif risk_text == "Trung bình":
+            color = "#ffc107"
+        elif risk_text == "Cao":
+            color = "#fd7e14"
+        elif risk_text == "Nghiêm trọng":
+            color = "#dc3545"
+        self.cb_risk.setStyleSheet(f"color: {color}; font-weight: bold; font-size: 14px;")
+
     def _get_data(self):
-        """Thu thập dữ liệu từ Form"""
         return {
             "capa_id": self.txt_id.text(),
             "title": self.txt_title.text(),
             "source": self.cb_source.currentText(),
-
-            # Dùng text() cho LineEdit Rủi ro
             "risk_level": self.cb_risk.text(),
-
             "owner": self.txt_owner.text(),
             "due_date": self.dt_due.date().toString("yyyy-MM-dd"),
             "description": self.txt_desc.toPlainText(),
@@ -449,23 +444,20 @@ class CapaDetailDialog(MessageBoxBase):
         }
 
     def _on_save_clicked(self):
-        """Xử lý sự kiện bấm nút Lưu"""
         data = self._get_data()
         capa_id = data.get("capa_id")
 
         success = False
-        # Nếu có ID thực (bắt đầu bằng CP-) thì là Update
         if capa_id and "CP-" in capa_id:
             success = self.service.update_capa(data)
             action = "Cập nhật"
         else:
-            # Ngược lại là Create
             success = self.service.create_capa_entry(**data)
             action = "Tạo mới"
 
         if success:
             InfoBar.success("Thành công", f"Đã {action} hồ sơ CAPA.", parent=self)
-            self.accept()  # Đóng dialog
+            self.accept()
         else:
             InfoBar.error("Lỗi", f"Không thể {action} hồ sơ. Vui lòng kiểm tra lại.", parent=self)
 
@@ -480,12 +472,34 @@ class CapaDetailDialog(MessageBoxBase):
 # =============================================================================
 # 2. TRANG QUẢN LÝ CHÍNH (CAPA PAGE)
 # =============================================================================
+# =============================================================================
+# 2. TRANG QUẢN LÝ CHÍNH (CAPA PAGE)
+# =============================================================================
 class CapaPage(QWidget):
-    def __init__(self, parent=None):
+    def __init__(self, *args, **kwargs):
+        # Lấy parent một cách an toàn dù Router truyền kiểu gì
+        parent = args[0] if args and isinstance(args[0], QWidget) else kwargs.get('parent')
         super().__init__(parent)
+
+        # 🌟 "CHIẾU YÊU KÍNH": QUÉT MỌI HƯỚNG ĐỂ TÌM QUYỀN VIEWER 🌟
+        self.role = "USER"
+
+        # 1. Quét trong tất cả tham số truyền vào (Chống lỗi xô lệch vị trí)
+        all_vals = [str(a).upper() for a in args] + [str(v).upper() for v in kwargs.values()]
+        for val in all_vals:
+            if val in ["VIEWER", "ADMIN", "SUPERADMIN", "QA", "TRUONG_KHOA"]:
+                self.role = val
+                break
+
+        # 2. Quét "vét máng" từ cửa sổ mẹ (Main Window) nếu tham số bị rỗng
+        if parent and hasattr(parent, 'role') and parent.role:
+            self.role = str(parent.role).upper()
+
+        self.is_viewer = (self.role == "VIEWER")
+        # ==========================================================
+
         self.service = CapaService()
 
-        # Khởi tạo Service Export
         if CapaExportService:
             self.export_service = CapaExportService()
         else:
@@ -493,6 +507,7 @@ class CapaPage(QWidget):
 
         self._build_ui()
         self._load_data()
+        self._apply_permissions()  # Gọi khóa nút ngay sau khi vẽ UI
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
@@ -511,7 +526,7 @@ class CapaPage(QWidget):
         top_layout.addWidget(self.txt_search)
 
         self.cb_filter_status = ComboBox()
-        self.cb_filter_status.addItems(["Tất cả trạng thái", "Open", "In Progress", "Closed"])
+        self.cb_filter_status.addItems(["Tất cả trạng thái", "Đang mở", "Đang xử lý", "Chờ duyệt", "Đã đóng"])
         self.cb_filter_status.currentIndexChanged.connect(self._filter_table)
         top_layout.addWidget(self.cb_filter_status)
 
@@ -521,27 +536,18 @@ class CapaPage(QWidget):
         self.btn_refresh.clicked.connect(self._load_data)
         top_layout.addWidget(self.btn_refresh)
 
-        # --- NÚT XUẤT HỒ SƠ (Dạng DropDown) ---
+        # NÚT XUẤT HỒ SƠ
         self.btn_export = DropDownPushButton(FIF.SHARE, "Xuất Hồ Sơ", self)
-
         menu = RoundMenu(parent=self)
-
-        # --- SỬA LỖI TẠI ĐÂY: Dùng FIF.DOCUMENT thay vì FIF.WORD ---
         act_word = Action(FIF.DOCUMENT, "Xuất Word (.docx)", self)
         act_word.triggered.connect(lambda: self._export_current_selection("word"))
-
-        # Dùng FIF.FOLDER cho Excel (hoặc icon khác có sẵn)
         act_excel = Action(FIF.FOLDER, "Xuất Excel (.xlsx)", self)
         act_excel.triggered.connect(lambda: self._export_current_selection("excel"))
-
-        # Dùng FIF.PRINT cho PDF
         act_pdf = Action(FIF.PRINT, "Xuất PDF (.pdf)", self)
         act_pdf.triggered.connect(lambda: self._export_current_selection("pdf"))
-
         menu.addActions([act_word, act_excel, act_pdf])
         self.btn_export.setMenu(menu)
         top_layout.addWidget(self.btn_export)
-        # ---------------------------------
 
         self.btn_export_overdue = PushButton(FIF.DOWNLOAD, "Xuất Quá Hạn", self)
         self.btn_export_overdue.clicked.connect(self._on_export_overdue_clicked)
@@ -561,33 +567,52 @@ class CapaPage(QWidget):
         self.table.setAlternatingRowColors(True)
         self.table.setWordWrap(False)
 
-        # Kích hoạt menu chuột phải
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._show_context_menu)
 
-        cols = ["Mã CAPA", "Tiêu đề", "Nguồn", "Rủi ro", "Hạn chót", "Trạng thái", "Phụ trách", ""]
+        cols = ["Mã CAPA", "Tiêu đề", "Nguồn gốc", "Rủi ro", "Hạn chót", "Trạng thái", "Phụ trách", ""]
         self.table.setColumnCount(len(cols))
         self.table.setHorizontalHeaderLabels(cols)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
 
         self.table.doubleClicked.connect(self._open_edit_capa)
 
         layout.addWidget(self.table)
 
-    def _load_data(self):
-        """Tải dữ liệu lên bảng (Table)"""
-        self.table.setRowCount(0)
-        status = self.cb_filter_status.currentText()
-        if status == "Tất cả trạng thái": status = None
+    def _apply_permissions(self):
+        """🌟 HÀM TÀNG HÌNH NÚT NẾU LÀ VIEWER 🌟"""
+        if getattr(self, 'is_viewer', False):
+            self.btn_export.setVisible(False)
+            self.btn_export_overdue.setVisible(False)
+            self.btn_new.setVisible(False)
 
-        capas = self.service.get_all_capas(status)
+            # Chạy thêm lưới quét bảo mật tự động nếu có
+            try:
+                from app.utils.security_ui import SecurityUI
+                SecurityUI.enforce_viewer_mode(self)
+            except ImportError:
+                pass
+
+    def _load_data(self):
+        self.table.setRowCount(0)
+        capas = self.service.get_all_capas(None)
+
+        map_st = {"Open": "Đang mở", "In Progress": "Đang xử lý", "Pending Review": "Chờ duyệt",
+                  "Verification Pending": "Chờ duyệt", "Closed": "Đã đóng"}
+        map_rk = {"Low": "Thấp", "Medium": "Trung bình", "High": "Cao", "Critical": "Nghiêm trọng"}
+        map_src = {"IQC Failure": "Lỗi Nội kiểm (IQC)", "EQA Failure": "Lỗi Ngoại kiểm (EQA)",
+                   "Internal Audit": "Đánh giá nội bộ", "Customer Complaint": "Khiếu nại khách hàng",
+                   "Risk Assessment": "Đánh giá rủi ro"}
 
         for i, item in enumerate(capas):
+            item["status"] = map_st.get(item.get("status"), item.get("status"))
+            item["risk_level"] = map_rk.get(item.get("risk_level"), item.get("risk_level"))
+            item["source"] = map_src.get(item.get("source"), item.get("source"))
+
             self.table.insertRow(i)
 
-            # Logic check quá hạn
             is_overdue = False
-            if item.get("due_date") and item.get("status") != "Closed":
+            if item.get("due_date") and item.get("status") != "Đã đóng":
                 try:
                     due = dt.datetime.strptime(item["due_date"], "%Y-%m-%d").date()
                     if due < dt.date.today(): is_overdue = True
@@ -600,7 +625,7 @@ class CapaPage(QWidget):
                 id_item.setToolTip("Quá hạn!")
 
             t_item = QTableWidgetItem(item["title"])
-            t_item.setData(Qt.ItemDataRole.UserRole, item)  # Lưu data gốc để dùng khi sửa hoặc xuất file
+            t_item.setData(Qt.ItemDataRole.UserRole, item)
 
             self.table.setItem(i, 0, id_item)
             self.table.setItem(i, 1, t_item)
@@ -613,7 +638,13 @@ class CapaPage(QWidget):
 
             self.table.setCellWidget(i, 5, self._create_status_badge(item.get("status", "")))
             self.table.setItem(i, 6, QTableWidgetItem(item.get("owner", "")))
-            self.table.setItem(i, 7, QTableWidgetItem(FIF.EDIT.icon(), ""))
+
+            # Ẩn icon bút chì ở cột cuối nếu là VIEWER
+            icon_item = QTableWidgetItem("") if getattr(self, 'is_viewer', False) else QTableWidgetItem(FIF.EDIT.icon(),
+                                                                                                        "")
+            self.table.setItem(i, 7, icon_item)
+
+        self._filter_table()
 
     def _open_new_capa(self):
         dlg = CapaDetailDialog(self)
@@ -623,34 +654,31 @@ class CapaPage(QWidget):
         r = self.table.currentRow()
         if r < 0: return
         data = self.table.item(r, 1).data(Qt.ItemDataRole.UserRole)
-        dlg = CapaDetailDialog(self, data)
+
+        # Truyền quyền Viewer vào form chi tiết để khóa luôn nút trong đó
+        dlg = CapaDetailDialog(self, data, is_viewer=self.is_viewer)
         if dlg.exec(): self._load_data()
 
-    # --- HÀM XỬ LÝ XUẤT FILE TỪ NÚT BẤM ---
     def _export_current_selection(self, file_type):
-        """Xuất file cho dòng đang được chọn"""
         row = self.table.currentRow()
         if row < 0:
             InfoBar.warning("Chưa chọn hồ sơ", "Vui lòng click vào một dòng trong bảng trước.", parent=self)
             return
-
-        # Lấy data từ cột 1 (UserRole)
         data_item = self.table.item(row, 1)
         if not data_item: return
         data = data_item.data(Qt.ItemDataRole.UserRole)
-
-        # Gọi hàm chung
         self._handle_export(data, file_type)
 
-    # --- Context Menu (Chuột phải) ---
     def _show_context_menu(self, pos):
+        # KHÓA MENU CHUỘT PHẢI NẾU LÀ VIEWER
+        if getattr(self, 'is_viewer', False): return
+
         item = self.table.itemAt(pos)
         if not item: return
         r = item.row()
         data = self.table.item(r, 1).data(Qt.ItemDataRole.UserRole)
         menu = QMenu(self)
 
-        # SỬA ICON TẠI ĐÂY NỮA
         act_word = menu.addAction(FIF.DOCUMENT.icon(), "Xuất Word")
         act_xls = menu.addAction(FIF.FOLDER.icon(), "Xuất Excel")
         act_pdf = menu.addAction(FIF.PRINT.icon(), "Xuất PDF")
@@ -663,32 +691,22 @@ class CapaPage(QWidget):
         elif res == act_pdf:
             self._handle_export(data, "pdf")
 
-    # --- Logic chung xuất file ---
     def _handle_export(self, data, type):
         if not self.export_service:
             InfoBar.error("Lỗi", "Chưa cài đặt module Export.", parent=self)
             return
 
-        if type == "excel":
-            ext = ".xlsx"; filter_str = "Excel (*.xlsx)"
-        elif type == "pdf":
-            ext = ".pdf"; filter_str = "PDF (*.pdf)"
-        else:
-            ext = ".docx"; filter_str = "Word (*.docx)"
+        ext = ".xlsx" if type == "excel" else ".pdf" if type == "pdf" else ".docx"
+        filter_str = "Excel (*.xlsx)" if type == "excel" else "PDF (*.pdf)" if type == "pdf" else "Word (*.docx)"
 
         path, _ = QFileDialog.getSaveFileName(self, "Lưu file", f"{data['capa_id']}{ext}", filter_str)
         if path:
             success, msg = False, ""
-
-            # --- FIX QUAN TRỌNG: Gọi đúng tham số của Service ---
             if type == "excel":
-                # Excel service cần output_path
                 success, msg = self.export_service.export_excel(data, "template_capa.xlsx", output_path=path)
             elif type == "pdf":
-                # PDF service cần output_path
                 success, msg = self.export_service.export_pdf(data, output_path=path)
             elif type == "word" and hasattr(self.export_service, 'export_word'):
-                # Word service dùng save_path
                 success, msg = self.export_service.export_word(data, save_path=path)
 
             if success:
@@ -697,30 +715,35 @@ class CapaPage(QWidget):
             else:
                 InfoBar.error("Lỗi", msg, parent=self)
 
-    # --- Helpers UI ---
     def _create_status_badge(self, status):
         b = InfoBadge.info(status)
-        if status == "Closed":
-            b = InfoBadge.success("Closed")
-        elif status == "Open":
-            b = InfoBadge.error("Open")
-        w = QWidget();
-        l = QHBoxLayout(w);
-        l.setContentsMargins(4, 2, 4, 2);
-        l.setAlignment(Qt.AlignCenter);
+        if status == "Đã đóng":
+            b = InfoBadge.success("Đã đóng")
+        elif status == "Đang mở":
+            b = InfoBadge.error("Đang mở")
+        elif status == "Đang xử lý":
+            b = InfoBadge.warning("Đang xử lý")
+
+        w = QWidget()
+        l = QHBoxLayout(w)
+        l.setContentsMargins(4, 2, 4, 2)
+        l.setAlignment(Qt.AlignmentFlag.AlignCenter)
         l.addWidget(b)
         return w
 
     def _create_risk_badge(self, risk):
         b = InfoBadge.success(risk)
-        if risk == "Critical":
-            b = InfoBadge.error("Critical")
-        elif risk == "High":
-            b = InfoBadge.warning("High")
-        w = QWidget();
-        l = QHBoxLayout(w);
-        l.setContentsMargins(4, 2, 4, 2);
-        l.setAlignment(Qt.AlignCenter);
+        if risk == "Nghiêm trọng":
+            b = InfoBadge.error("Nghiêm trọng")
+        elif risk == "Cao":
+            b = InfoBadge.warning("Cao")
+        elif risk == "Trung bình":
+            b = InfoBadge.info("Trung bình")
+
+        w = QWidget()
+        l = QHBoxLayout(w)
+        l.setContentsMargins(4, 2, 4, 2)
+        l.setAlignment(Qt.AlignmentFlag.AlignCenter)
         l.addWidget(b)
         return w
 
@@ -744,13 +767,17 @@ class CapaPage(QWidget):
         if c > 0: InfoBar.error("Cảnh báo", f"Có {c} hồ sơ quá hạn!", parent=self, duration=5000)
 
     def _on_export_overdue_clicked(self):
-        # Xuất danh sách quá hạn ra Excel
         all_capas = self.service.get_all_capas(None)
         today = dt.date.today()
         overdue_list = []
 
+        map_st = {"Open": "Đang mở", "In Progress": "Đang xử lý", "Pending Review": "Chờ duyệt",
+                  "Verification Pending": "Chờ duyệt", "Closed": "Đã đóng"}
+
         for item in all_capas:
-            if item["due_date"] and item["status"] != "Closed":
+            status_vn = map_st.get(item.get("status"), item.get("status", "Đang mở"))
+
+            if item.get("due_date") and status_vn != "Đã đóng":
                 try:
                     due_date = dt.datetime.strptime(item["due_date"], "%Y-%m-%d").date()
                     if due_date < today:
@@ -758,7 +785,7 @@ class CapaPage(QWidget):
                             "Mã CAPA": item["capa_id"],
                             "Tiêu đề": item["title"],
                             "Hạn chót": item["due_date"],
-                            "Trạng thái": item["status"],
+                            "Trạng thái": status_vn,
                             "Người phụ trách": item["owner"]
                         })
                 except:
@@ -769,7 +796,8 @@ class CapaPage(QWidget):
             return
 
         file_path, _ = QFileDialog.getSaveFileName(self, "Lưu danh sách quá hạn",
-                                                   f"Overdue_{today.strftime('%d%m')}.xlsx", "Excel Files (*.xlsx)")
+                                                   f"Danh_sach_Qua_han_{today.strftime('%d%m')}.xlsx",
+                                                   "Excel Files (*.xlsx)")
         if file_path:
             try:
                 df = pd.DataFrame(overdue_list)

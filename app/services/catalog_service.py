@@ -311,7 +311,7 @@ class CatalogService:
             new_lot = CatalogLot(
                 lot_name=name, lot_code=lot.strip(), mfg_date=mfg_date, exp_date=exp_date,
                 department_id=dept_id, status=status, level=level,
-                device_sample_id=device_sample_id, sync_flag=1, created_at=datetime.datetime.utcnow()
+                device_sample_id=device_sample_id, sync_flag=1, created_at=datetime.datetime.now(datetime.timezone.utc)
             )
             self.db.add(new_lot)
             self.db.commit()
@@ -567,32 +567,59 @@ class CatalogService:
         try:
             lot_id = None
             if lot_no:
-                l = self.db.query(CatalogLot).filter(CatalogLot.lot_code == lot_no, CatalogLot.sync_flag != 2).first()
+                # 🌟 BỌC THÉP MAPPING SID TẠI ĐÂY 🌟
+                # Tạo một bản "sạch" để dự phòng
+                clean_lot = str(lot_no).strip(" .")
+
+                # Quét qua cả 2 cột: lot_code và device_sample_id.
+                # Bao vây cả trường hợp máy nhả có dấu cách và không có dấu cách!
+                l = self.db.query(CatalogLot).filter(
+                    or_(
+                        CatalogLot.device_sample_id == lot_no,  # 1. Khớp tuyệt đối mã SID máy (vd: "QCN... ")
+                        CatalogLot.lot_code == lot_no,  # 2. Khớp tuyệt đối tên LOT
+                        CatalogLot.device_sample_id == clean_lot,  # 3. Dự phòng khớp mã SID đã gọt
+                        CatalogLot.lot_code == clean_lot  # 4. Dự phòng khớp LOT đã gọt
+                    ),
+                    CatalogLot.sync_flag != 2
+                ).first()
+
                 if l: lot_id = l.id
+
             if lot_no and not lot_id: return None
 
-            q = self.db.query(CatalogAnalyte).filter(func.lower(CatalogAnalyte.test_name) == test_code.lower(),
-                                                     CatalogAnalyte.sync_flag != 2)
+            tc_lower = test_code.lower().strip()
+            lv_clean = level_str.replace("Level", "").replace("L", "").strip().lower()
+            allowed_levels = [level_str.lower(), lv_clean, f"l{lv_clean}"]
+
+            # 🌟 Kéo dữ liệu lên Python để xử lý tiếng Việt an toàn
+            q = self.db.query(CatalogAnalyte).filter(CatalogAnalyte.sync_flag != 2)
             if lot_id:
                 q = q.filter(CatalogAnalyte.lot_id == lot_id)
             else:
                 q = q.order_by(desc(CatalogAnalyte.updated_at))
 
-            q = q.join(CatalogLot, CatalogAnalyte.lot_id == CatalogLot.id)
-            lv_clean = level_str.replace("Level", "").replace("L", "").strip()
-            q = q.filter(or_(CatalogLot.level == level_str, CatalogLot.level == lv_clean))
+            all_analytes = q.all()
 
-            r = q.first()
-            if r:
-                info = self.db.query(CatalogLot, Department.name).outerjoin(Department,
-                                                                            CatalogLot.department_id == Department.id).filter(
-                    CatalogLot.id == r.lot_id).first()
-                d_name = info[1] if info else ""
-                return self._analyte_to_dict(r, d_name)
-            return None
-        except Exception:
-            return None
+            for r in all_analytes:
+                # 1. So khớp Level
+                r_lvl = str(getattr(r, 'level', '')).strip().lower()
+                if r_lvl not in allowed_levels:
+                    continue
 
+                # 2. So khớp Tên/Mã bằng Python
+                db_tc = str(getattr(r, 'test_code', '')).lower().strip()
+                db_tn = str(getattr(r, 'test_name', '')).lower().strip()
+                db_lims = str(getattr(r, 'lims_code', '')).lower().strip()
+
+                if tc_lower in [db_tc, db_tn, db_lims]:
+                    info = self.db.query(CatalogLot, Department.name).outerjoin(Department, CatalogLot.department_id == Department.id).filter(CatalogLot.id == r.lot_id).first()
+                    d_name = info[1] if info else ""
+                    return self._analyte_to_dict(r, d_name)
+
+            return None
+        except Exception as e:
+            print(f"Error get_target: {e}")
+            return None
     def get_details_by_lot(self, lot_id: str) -> List[Dict[str, Any]]:
         return self.list_details(lot_id)
 
@@ -669,36 +696,67 @@ class CatalogService:
     # ----------------------------------------------------------------
     # 8. EXCEL & UTILS
     # ----------------------------------------------------------------
-    def export_excel(self, filepath: str, lot_id: Optional[str] = None) -> None:
+    def export_excel(self, filepath: str, lot_ids: Optional[List[str]] = None) -> None:
+        """Xuất Excel: Hỗ trợ xuất các LOT được chọn + Chi tiết Analytes đính kèm"""
+        # Nếu giao diện truyền vào 1 chuỗi string thay vì list, ta ép nó về list
+        if isinstance(lot_ids, str):
+            lot_ids = [lot_ids]
+
         try:
             from openpyxl import Workbook
         except ImportError:
             return
+
         wb = Workbook()
-        ws1 = wb.active;
+        ws1 = wb.active
         ws1.title = "LOTS"
         ws2 = wb.create_sheet("ANALYTES")
-        lots = self.list_lots()
+
+        # --- 1. XUẤT SHEET LOTS ---
+        all_lots = self.list_lots()
+
+        # Nếu có chọn LOT cụ thể trên giao diện, tiến hành lọc
+        if lot_ids:
+            lots = [l for l in all_lots if str(l.get('id')) in lot_ids]
+        else:
+            lots = all_lots  # Không chọn thì xuất tất cả
+
         if lots:
             headers = list(lots[0].keys())
             ws1.append(headers)
-            for r in lots: ws1.append([str(r.get(h)) for h in headers])
+            for r in lots:
+                ws1.append([str(r.get(h) or "") for h in headers])
 
+        # --- 2. XUẤT SHEET ANALYTES ---
         q = self.db.query(CatalogAnalyte).filter(CatalogAnalyte.sync_flag != 2)
-        if lot_id: q = q.filter(CatalogAnalyte.lot_id == str(lot_id))
+        if lot_ids:
+            q = q.filter(CatalogAnalyte.lot_id.in_(lot_ids))
+
         analytes = []
         for a in q.all():
             info = self.db.query(CatalogLot, Department.name).outerjoin(Department).filter(
                 CatalogLot.id == a.lot_id).first()
             d = info[1] if info else ""
             analytes.append(self._analyte_to_dict(a, d))
+
         if analytes:
             headers = list(analytes[0].keys())
+
+            # 🌟 MẸO UX: Chèn thêm cột "lot_no" vào Excel để KTV dễ nhìn dễ sửa
+            if "lot_no" not in headers:
+                headers.insert(1, "lot_no")
+                for r in analytes:
+                    matching_lot = next((l for l in lots if str(l['id']) == str(r.get('lot_id'))), None)
+                    r['lot_no'] = matching_lot['lot_no'] if matching_lot else ""
+
             ws2.append(headers)
-            for r in analytes: ws2.append([str(r.get(h)) for h in headers])
+            for r in analytes:
+                ws2.append([str(r.get(h) or "") for h in headers])
+
         wb.save(filepath)
 
     def import_excel(self, filepath: str, default_lot_id: Optional[str] = None) -> Dict[str, int]:
+        """Nhập Excel: Tự động Mapping Analytes vào LOT dựa trên Tên (lot_no)"""
         try:
             from openpyxl import load_workbook
         except ImportError:
@@ -706,52 +764,91 @@ class CatalogService:
 
         wb = load_workbook(filepath, data_only=True)
         stats = {"lots": 0, "analytes": 0}
+
+        # Bộ nhớ đệm lưu ID của các LOT vừa mới tạo
         lot_map = {}
 
-        if not default_lot_id and "LOTS" in wb.sheetnames:
+        # --- 1. NHẬP BẢNG LOTS ---
+        if "LOTS" in wb.sheetnames:
             ws = wb["LOTS"]
-            headers = [c.value for c in ws[1]]
+            headers = [str(c.value).strip().lower() for c in ws[1] if c.value]
+
             for row in ws.iter_rows(min_row=2, values_only=True):
+                if not any(row): continue  # Bỏ qua dòng trống
                 r = dict(zip(headers, row))
-                lot_code = str(r.get("lot_no") or r.get("lot") or "")
+
+                # Bọc thép khoảng trắng bằng .strip()
+                lot_code = str(r.get("lot_no") or r.get("lot") or r.get("lot_code") or "").strip()
                 if not lot_code: continue
 
                 dept_id = self._get_or_create_dept_id(r.get("department"))
-                existing = self.db.query(CatalogLot).filter(CatalogLot.lot_code == lot_code,
-                                                            CatalogLot.department_id == dept_id,
-                                                            CatalogLot.sync_flag != 2).first()
+                existing = self.db.query(CatalogLot).filter(
+                    CatalogLot.lot_code == lot_code,
+                    CatalogLot.sync_flag != 2
+                )
+                if dept_id: existing = existing.filter(CatalogLot.department_id == dept_id)
+                existing = existing.first()
 
                 if existing:
-                    if r.get("mfg_date"): existing.mfg_date = r.get("mfg_date")
-                    if r.get("expiry_date"): existing.exp_date = r.get("expiry_date")
+                    if r.get("mfg_date") or r.get("mfg"): existing.mfg_date = r.get("mfg_date") or r.get("mfg")
+                    if r.get("expiry_date") or r.get("exp_date"): existing.exp_date = r.get("expiry_date") or r.get(
+                        "exp_date")
                     existing.sync_flag = 1
                     lot_map[lot_code] = existing.id
                 else:
                     new_lot = CatalogLot(
-                        lot_name=r.get("name") or r.get("lot_name"), lot_code=lot_code,
-                        mfg_date=r.get("mfg_date"), exp_date=r.get("expiry_date"),
-                        department_id=dept_id, status=r.get("status") or "active", sync_flag=1
+                        lot_name=r.get("name") or r.get("lot_name"),
+                        lot_code=lot_code,
+                        mfg_date=r.get("mfg_date") or r.get("mfg"),
+                        exp_date=r.get("expiry_date") or r.get("exp_date"),
+                        department_id=dept_id,
+                        status=r.get("status") or "active",
+                        device_sample_id=r.get("device_sample_id"),
+                        sync_flag=1
                     )
                     self.db.add(new_lot)
-                    self.db.commit()
+                    self.db.flush()  # Bắt buộc lấy ID ngay lập tức
                     lot_map[lot_code] = new_lot.id
                     stats["lots"] += 1
 
+            self.db.commit()
+
+        # --- 2. NHẬP BẢNG ANALYTES ---
         sheet_name = "ANALYTES" if "ANALYTES" in wb.sheetnames else (
             wb.sheetnames[0] if len(wb.sheetnames) == 1 else None)
         if sheet_name:
             ws = wb[sheet_name]
-            headers = [c.value for c in ws[1]]
+            headers = [str(c.value).strip().lower() for c in ws[1] if c.value]
+
             for row in ws.iter_rows(min_row=2, values_only=True):
+                if not any(row): continue
                 r = dict(zip(headers, row))
+
                 test_name = r.get("test_name")
                 if not test_name: continue
 
                 target_lot_id = default_lot_id
+
+                # 🌟 MAPPING THÔNG MINH: TÌM THEO TÊN LOT NẾU KHÔNG CÓ ID BẰNG SỐ 🌟
                 if not target_lot_id:
-                    file_lot_id = str(r.get("lot_id") or "")
-                    if file_lot_id and self.db.query(CatalogLot).get(file_lot_id): target_lot_id = file_lot_id
-                if not target_lot_id: continue
+                    file_lot_id = str(r.get("lot_id") or "").strip()
+                    # 1. Tìm theo ID UUID (nếu lấy từ file xuất Excel)
+                    if file_lot_id and self.db.query(CatalogLot).get(file_lot_id):
+                        target_lot_id = file_lot_id
+                    else:
+                        # 2. Tìm bằng tên LOT (Cứu cánh khi KTV gõ tay)
+                        ref_lot_no = str(r.get("lot_no") or r.get("lot") or "").strip()
+                        if ref_lot_no:
+                            if ref_lot_no in lot_map:  # Tìm trong danh sách vừa tạo
+                                target_lot_id = lot_map[ref_lot_no]
+                            else:  # Tìm sâu trong Database
+                                existing_lot = self.db.query(CatalogLot).filter(CatalogLot.lot_code == ref_lot_no,
+                                                                                CatalogLot.sync_flag != 2).first()
+                                if existing_lot:
+                                    target_lot_id = str(existing_lot.id)
+                                    lot_map[ref_lot_no] = target_lot_id
+
+                if not target_lot_id: continue  # Nếu vẫn vô vọng không thấy LOT thì bỏ qua chỉ số này
 
                 test_code = str(r.get("test_code") or test_name).strip()
                 meta_import = {
@@ -760,29 +857,42 @@ class CatalogService:
                 }
                 note_json = json.dumps(meta_import, ensure_ascii=False)
 
-                existing_a = self.db.query(CatalogAnalyte).filter(CatalogAnalyte.lot_id == target_lot_id,
-                                                                  CatalogAnalyte.test_code == test_code,
-                                                                  CatalogAnalyte.sync_flag != 2).first()
+                existing_a = self.db.query(CatalogAnalyte).filter(
+                    CatalogAnalyte.lot_id == str(target_lot_id),
+                    CatalogAnalyte.test_code == test_code,
+                    CatalogAnalyte.sync_flag != 2
+                ).first()
 
                 if existing_a:
-                    if r.get("mean"): existing_a.mean = _to_float(r.get("mean"))
-                    if r.get("sd"): existing_a.sd = _to_float(r.get("sd"))
-                    if r.get("tea"): existing_a.tea = _to_float(r.get("tea"))
+                    if r.get("mean") is not None: existing_a.mean = _to_float(r.get("mean"))
+                    if r.get("sd") is not None: existing_a.sd = _to_float(r.get("sd"))
+                    if r.get("tea") is not None: existing_a.tea = _to_float(r.get("tea"))
+                    if r.get("unit"): existing_a.unit = r.get("unit")
+                    if r.get("level"): existing_a.level = r.get("level")
+                    if r.get("lims_code"): existing_a.lims_code = r.get("lims_code")
                     existing_a.note = note_json
-                    existing_a.level = r.get("level")
                     existing_a.sync_flag = 1
                 else:
                     new_a = CatalogAnalyte(
-                        lot_id=target_lot_id, test_code=test_code, test_name=str(test_name).strip(),
-                        mean=_to_float(r.get("mean")), sd=_to_float(r.get("sd")), tea=_to_float(r.get("tea")),
-                        unit=r.get("unit"), note=note_json, sort_order=_to_float(r.get("sort_order")) or 0, sync_flag=1
+                        lot_id=str(target_lot_id),
+                        test_code=test_code,
+                        test_name=str(test_name).strip(),
+                        mean=_to_float(r.get("mean")),
+                        sd=_to_float(r.get("sd")),
+                        tea=_to_float(r.get("tea")),
+                        unit=r.get("unit"),
+                        note=note_json,
+                        level=r.get("level"),
+                        lims_code=r.get("lims_code"),
+                        sort_order=_to_float(r.get("sort_order")) or 0,
+                        sync_flag=1
                     )
-                    new_a.level = r.get("level")
                     self.db.add(new_a)
                     stats["analytes"] += 1
-                self.db.commit()
 
-            return stats
+            self.db.commit()
+
+        return stats
 
     def update_analyte_mapping(self, detail_id: str, lims_code: str):
         try:

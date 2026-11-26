@@ -1,14 +1,23 @@
 # -*- coding: utf-8 -*-
+"""
+app/ui/views/settings/settings_page.py
+TRANG CÀI ĐẶT HỆ THỐNG
+FIXED:
+- Bổ sung Công tắc Bật/Tắt kết nối Server (Mặc định: Tắt).
+- Khóa (Disable) các ô cấu hình Server khi công tắc Tắt.
+- Chuẩn hóa toàn bộ Enum PySide6 để diệt lỗi gạch vàng.
+- [MỚI] Thêm công tắc Bật/Tắt Westgard Đa mức (Multi-level) cho Lab nhỏ.
+- [SECURITY] Chặn hoàn toàn giao diện Cài đặt nếu là tài khoản VIEWER.
+"""
 import os
+import json
 import traceback
-import base64  # Import để mã hóa pass database
 from app.core.path_manager import PathManager
-from PySide6.QtGui import QTextCursor
-from PySide6.QtCore import Qt, QUrl
-from PySide6.QtGui import QDesktopServices, QTextCursor
+from PySide6.QtGui import QTextCursor, QDesktopServices
+from PySide6.QtCore import Qt, QUrl, QSettings
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QLabel, QFileDialog,
-    QDialog, QTextEdit, QLineEdit
+    QDialog, QTextEdit, QApplication
 )
 
 # Import widget giao diện
@@ -16,18 +25,24 @@ from qfluentwidgets import (
     ScrollArea, SettingCardGroup, SwitchSettingCard,
     PrimaryPushSettingCard, PushSettingCard, FluentIcon as FIF,
     InfoBar, InfoBarPosition, setTheme, Theme, LineEdit as FluentLineEdit,
-    ComboBox, SettingCard
+    ComboBox, SettingCard, PasswordLineEdit,
+    MessageBoxBase, SubtitleLabel, BodyLabel, ProgressBar
 )
 
-# [QUAN TRỌNG] Import SQLAlchemy để test kết nối Server
 from sqlalchemy import create_engine
 
-# Import QSettings để lưu cục bộ (thay vì ConfigMock)
-from PySide6.QtCore import QSettings
+# [UPDATE] IMPORT LÕI AUTO UPDATER
+try:
+    from app.core.updater import UpdateCheckerThread, DownloadUpdateThread, execute_installer, CURRENT_VERSION
+
+    HAS_UPDATER = True
+except ImportError:
+    HAS_UPDATER = False
+    CURRENT_VERSION = "1.0.0"
 
 
 class AppConfig:
-    """Wrapper đơn giản để dùng QSettings giống như dict"""
+    """Wrapper đơn giản để dùng QSettings cho các cài đặt UI cục bộ"""
 
     def __init__(self):
         self.settings = QSettings("NguyenHung", "QCLabManager")
@@ -39,8 +54,63 @@ class AppConfig:
         self.settings.setValue(key, value)
 
 
-# Khởi tạo instance cấu hình toàn cục cho file này
 cfg = AppConfig()
+
+
+# ============================================================
+# HỘP THOẠI CẬP NHẬT PHẦN MỀM (AUTO UPDATER DIALOG)
+# ============================================================
+class UpdateDialog(MessageBoxBase):
+    def __init__(self, update_data, parent=None):
+        super().__init__(parent)
+        self.update_data = update_data
+
+        self.titleLabel = SubtitleLabel("Phát hiện bản cập nhật mới!", self)
+
+        new_version = update_data.get('version', 'Unknown')
+        notes = update_data.get('release_notes', 'Không có chi tiết.')
+
+        self.lbl_info = BodyLabel(f"Phiên bản {new_version} đã sẵn sàng (Hiện tại: {CURRENT_VERSION})", self)
+        self.lbl_notes = BodyLabel(f"Chi tiết cập nhật:\n{notes}", self)
+
+        self.progress_bar = ProgressBar(self)
+        self.progress_bar.hide()
+
+        self.viewLayout.addWidget(self.titleLabel)
+        self.viewLayout.addSpacing(10)
+        self.viewLayout.addWidget(self.lbl_info)
+        self.viewLayout.addWidget(self.lbl_notes)
+        self.viewLayout.addSpacing(15)
+        self.viewLayout.addWidget(self.progress_bar)
+
+        self.yesButton.setText("Tải và Cài đặt ngay")
+        self.cancelButton.setText("Để sau")
+        self.widget.setMinimumWidth(400)
+        self.downloader = None
+
+    def accept(self):
+        self.yesButton.setEnabled(False)
+        self.cancelButton.setEnabled(False)
+        self.yesButton.setText("Đang tải xuống...")
+        self.progress_bar.show()
+
+        url = self.update_data.get('download_url')
+        self.downloader = DownloadUpdateThread(url)
+        self.downloader.progress_updated.connect(self.progress_bar.setValue)
+        self.downloader.download_complete.connect(self.on_download_success)
+        self.downloader.error_occurred.connect(self.on_download_error)
+        self.downloader.start()
+
+    def on_download_success(self, file_path):
+        self.yesButton.setText("Đang khởi động Setup...")
+        execute_installer(file_path)
+
+    def on_download_error(self, err):
+        self.lbl_notes.setText(f"❌ Lỗi tải xuống: {err}\nVui lòng kiểm tra lại mạng.")
+        self.yesButton.setEnabled(True)
+        self.cancelButton.setEnabled(True)
+        self.yesButton.setText("Thử tải lại")
+        self.progress_bar.hide()
 
 
 # --- 1. HỘP THOẠI XEM LOG ---
@@ -62,7 +132,6 @@ class LogViewerDialog(QDialog):
         self._load_log()
 
     def _load_log(self):
-        log_dir = "logs"
         log_path = os.path.join(PathManager.get_log_dir(), f"app{os.extsep}log")
         self.lbl_info.setText(f"Hiển thị log từ file: {log_path}")
 
@@ -82,20 +151,35 @@ class LogViewerDialog(QDialog):
 
 # --- 2. TRANG CÀI ĐẶT CHÍNH ---
 class SettingsPage(ScrollArea):
-    def __init__(self, parent=None):
+    def __init__(self, *args, **kwargs):
+        # Lấy parent an toàn
+        parent = args[0] if args and isinstance(args[0], QWidget) else kwargs.get('parent')
         super().__init__(parent)
+
+        # 🌟 "CHIẾU YÊU KÍNH": QUÉT TÌM QUYỀN TỪ ROUTER 🌟
+        self.role = "USER"
+        all_vals = [str(a).upper() for a in args] + [str(v).upper() for v in kwargs.values()]
+        for val in all_vals:
+            if val in ["VIEWER", "ADMIN", "SUPERADMIN", "QA", "TRUONG_KHOA"]:
+                self.role = val
+                break
+
+        if parent and hasattr(parent, 'role') and parent.role:
+            self.role = str(parent.role).upper()
+
+        self.is_viewer = (self.role == "VIEWER")
+        # =========================================================
+
         self.view = QWidget(self)
         self.view.setObjectName("settingsView")
         self.vbox = QVBoxLayout(self.view)
 
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-
         self.setViewportMargins(0, 0, 0, 0)
         self.setWidget(self.view)
         self.setWidgetResizable(True)
         self.setObjectName("settings_page")
 
-        # Style trong suốt
         self.view.setStyleSheet("#settingsView { background-color: transparent; }")
         self.setStyleSheet("SettingsPage, ScrollArea { background-color: transparent; border: none; }")
 
@@ -109,6 +193,32 @@ class SettingsPage(ScrollArea):
         self.vbox.setSpacing(20)
         self.vbox.setContentsMargins(36, 20, 36, 20)
 
+        # 🌟 NẾU LÀ VIEWER -> KHÓA CỬA TỪ VÒNG GỬI XE 🌟
+        if getattr(self, 'is_viewer', False):
+            self.lbl_title = QLabel("Cài đặt Hệ thống", self)
+            self.lbl_title.setStyleSheet("font-size: 26px; font-weight: bold; font-family: 'Segoe UI';")
+            self.vbox.addWidget(self.lbl_title)
+
+            lock_msg = BodyLabel(
+                "🔒 TRUY CẬP BỊ TỪ CHỐI\n\nBạn đang sử dụng tài khoản VIEWER.\nBạn không có quyền xem hoặc thay đổi các cấu hình hệ thống.",
+                self)
+            lock_msg.setStyleSheet("color: #d13438; font-size: 16px; padding: 30px;")
+            lock_msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            card = SettingCardGroup("Bảo mật Hệ thống", self.view)
+            card.layout().addWidget(lock_msg)
+
+            self.vbox.addWidget(card)
+            self.vbox.addStretch(1)
+
+            try:
+                from app.utils.security_ui import SecurityUI
+                SecurityUI.enforce_viewer_mode(self)
+            except ImportError:
+                pass
+            return  # 🌟 KẾT THÚC HÀM TẠI ĐÂY, KHÔNG VẼ THÊM BẤT KỲ FORM NÀO BÊN DƯỚI 🌟
+
+        # --- NẾU LÀ ADMIN, VẼ GIAO DIỆN BÌNH THƯỜNG ---
         self.lbl_title = QLabel("Cài đặt Hệ thống", self)
         self.lbl_title.setStyleSheet("font-size: 26px; font-weight: bold; font-family: 'Segoe UI';")
         self.vbox.addWidget(self.lbl_title)
@@ -124,58 +234,64 @@ class SettingsPage(ScrollArea):
         self.vbox.addStretch(1)
 
     # ============================================================
-    # 1. SERVER CONFIGURATION
+    # 1. MÁY CHỦ TRUNG TÂM (POSTGRESQL)
     # ============================================================
     def _init_server_group(self):
-        self.grp_server = SettingCardGroup("Máy chủ PostgreSQL", self.view)
+        self.grp_server = SettingCardGroup("Máy chủ Trung tâm (PostgreSQL)", self.view)
 
-        # Đổi key lấy dữ liệu khớp với _save_server_config
-        self.card_host = SettingCard(FIF.GLOBE, "Địa chỉ Host", "IP Máy chủ (VD: localhost hoặc 192.168.1.10)",
-                                     self.grp_server)
+        # Công tắc Bật/Tắt Đồng bộ Server
+        self.card_enable_sync = SwitchSettingCard(
+            FIF.WIFI, "Bật đồng bộ Server",
+            "Kết nối máy chủ PostgreSQL để tải & đẩy dữ liệu (Mặc định: Tắt)",
+            configItem=None, parent=self.grp_server
+        )
+
+        is_sync_enabled = str(cfg.get("enable_server_sync", "false")).lower() == "true"
+        self.card_enable_sync.setChecked(is_sync_enabled)
+        self.card_enable_sync.checkedChanged.connect(self._on_toggle_server_sync)
+        self.grp_server.addSettingCard(self.card_enable_sync)
+
+        # 1. Host
+        self.card_host = SettingCard(FIF.GLOBE, "Địa chỉ Host", "IP Máy chủ (VD: 192.168.1.31)", self.grp_server)
         self.txt_host = FluentLineEdit(self.card_host)
-        self.txt_host.setText(cfg.get("db/host", "localhost"))
-        self.txt_host.setFixedWidth(200)
+        self.txt_host.setPlaceholderText("192.168.1.31")
+        self.txt_host.setFixedWidth(250)
         self.card_host.hBoxLayout.addWidget(self.txt_host, 0, Qt.AlignmentFlag.AlignRight)
         self.card_host.hBoxLayout.addSpacing(16)
 
-        self.card_port = SettingCard(FIF.TAG, "Cổng (Port)", "Cổng kết nối (Mặc định: 5432)", self.grp_server)
+        # 2. Port
+        self.card_port = SettingCard(FIF.COMMAND_PROMPT, "Cổng (Port)", "Mặc định: 5432", self.grp_server)
         self.txt_port = FluentLineEdit(self.card_port)
-        self.txt_port.setText(cfg.get("db/port", "5432"))
+        self.txt_port.setPlaceholderText("5432")
         self.txt_port.setFixedWidth(100)
         self.card_port.hBoxLayout.addWidget(self.txt_port, 0, Qt.AlignmentFlag.AlignRight)
         self.card_port.hBoxLayout.addSpacing(16)
 
-        self.card_dbname = SettingCard(FIF.FOLDER, "Tên Database", "Tên cơ sở dữ liệu trên Server", self.grp_server)
+        # 3. Database Name
+        self.card_dbname = SettingCard(FIF.FOLDER, "Tên Database", "Ví dụ: QClab", self.grp_server)
         self.txt_dbname = FluentLineEdit(self.card_dbname)
-        self.txt_dbname.setText(cfg.get("db/dbname", "QClab"))
-        self.txt_dbname.setFixedWidth(200)
+        self.txt_dbname.setPlaceholderText("QClab")
+        self.txt_dbname.setFixedWidth(250)
         self.card_dbname.hBoxLayout.addWidget(self.txt_dbname, 0, Qt.AlignmentFlag.AlignRight)
         self.card_dbname.hBoxLayout.addSpacing(16)
 
+        # 4. Username
         self.card_user = SettingCard(FIF.PEOPLE, "Tài khoản (User)", "Tên đăng nhập PostgreSQL", self.grp_server)
         self.txt_user = FluentLineEdit(self.card_user)
-        self.txt_user.setText(cfg.get("db/user", "postgres"))
-        self.txt_user.setFixedWidth(200)
+        self.txt_user.setPlaceholderText("postgres")
+        self.txt_user.setFixedWidth(250)
         self.card_user.hBoxLayout.addWidget(self.txt_user, 0, Qt.AlignmentFlag.AlignRight)
         self.card_user.hBoxLayout.addSpacing(16)
 
-        self.card_pass = SettingCard(FIF.EDIT, "Mật khẩu", "Mật khẩu truy cập Database", self.grp_server)
-        self.txt_pass = FluentLineEdit(self.card_pass)
-        self.txt_pass.setEchoMode(QLineEdit.EchoMode.Password)
-
-        # Giải mã mật khẩu nếu có
-        saved_pass = cfg.get("db/password", "")
-        if saved_pass:
-            try:
-                decrypted_pass = base64.b64decode(saved_pass.encode()).decode()
-                self.txt_pass.setText(decrypted_pass)
-            except:
-                pass
-
-        self.txt_pass.setFixedWidth(200)
+        # 5. Password
+        self.card_pass = SettingCard(FIF.INFO, "Mật khẩu", "Mật khẩu truy cập Database", self.grp_server)
+        self.txt_pass = PasswordLineEdit(self.card_pass)
+        self.txt_pass.setPlaceholderText("Nhập mật khẩu")
+        self.txt_pass.setFixedWidth(250)
         self.card_pass.hBoxLayout.addWidget(self.txt_pass, 0, Qt.AlignmentFlag.AlignRight)
         self.card_pass.hBoxLayout.addSpacing(16)
 
+        # 6. Nút Test
         self.card_save_server = PrimaryPushSettingCard(
             "Lưu & Kiểm tra kết nối", FIF.SAVE, "Áp dụng thay đổi",
             "Kiểm tra kết nối và lưu cấu hình PostgreSQL", self.grp_server
@@ -191,6 +307,103 @@ class SettingsPage(ScrollArea):
 
         self.vbox.addWidget(self.grp_server)
 
+        self._load_server_config()
+        self._toggle_server_fields(is_sync_enabled)
+
+    def _on_toggle_server_sync(self, is_on: bool):
+        cfg.set("enable_server_sync", is_on)
+        self._toggle_server_fields(is_on)
+
+        if is_on:
+            InfoBar.success("Đã bật", "Tính năng đồng bộ Server đã được mở khóa.", parent=self,
+                            position=InfoBarPosition.TOP_RIGHT)
+        else:
+            InfoBar.warning("Đã tắt", "Phần mềm sẽ chỉ chạy nội bộ (Offline).", parent=self,
+                            position=InfoBarPosition.TOP_RIGHT)
+
+    def _toggle_server_fields(self, is_enabled: bool):
+        self.txt_host.setEnabled(is_enabled)
+        self.txt_port.setEnabled(is_enabled)
+        self.txt_dbname.setEnabled(is_enabled)
+        self.txt_user.setEnabled(is_enabled)
+        self.txt_pass.setEnabled(is_enabled)
+        self.card_save_server.setEnabled(is_enabled)
+
+    def _load_server_config(self):
+        config_path = PathManager.get_config_path()
+        try:
+            if os.path.exists(config_path):
+                with open(config_path, "r", encoding="utf-8") as f:
+                    cfg_json = json.load(f)
+                    db_cfg = cfg_json.get("postgresql", {})
+
+                    self.txt_host.setText(db_cfg.get("host", "192.168.1.31"))
+                    self.txt_port.setText(str(db_cfg.get("port", "5432")))
+                    self.txt_dbname.setText(db_cfg.get("dbname", "QClab"))
+                    self.txt_user.setText(db_cfg.get("user", "postgres"))
+                    self.txt_pass.setText(db_cfg.get("password", ""))
+        except Exception as e:
+            print(f"Lỗi load config DB: {e}")
+
+    def _save_server_config(self):
+        host = self.txt_host.text().strip()
+        port = self.txt_port.text().strip() or "5432"
+        db_name = self.txt_dbname.text().strip()
+        user = self.txt_user.text().strip()
+        pwd = self.txt_pass.text().strip()
+
+        if not host or not db_name or not user:
+            InfoBar.warning("Cảnh báo", "Vui lòng nhập đủ Host, Database và User!", parent=self,
+                            position=InfoBarPosition.TOP_RIGHT)
+            return
+
+        self.card_save_server.setEnabled(False)
+        InfoBar.info("Đang kết nối...", f"Đang thử nghiệm kết nối tới PostgreSQL tại {host}...", parent=self,
+                     duration=2000)
+        QApplication.processEvents()
+
+        try:
+            conn_str = f"postgresql+psycopg2://{user}:{pwd}@{host}:{port}/{db_name}"
+            engine = create_engine(conn_str, connect_args={"connect_timeout": 3})
+
+            with engine.connect() as conn:
+                pass
+
+            config_path = PathManager.get_config_path()
+            cfg_json = {}
+            if os.path.exists(config_path):
+                with open(config_path, "r", encoding="utf-8") as f:
+                    cfg_json = json.load(f)
+
+            cfg_json["postgresql"] = {
+                "host": host,
+                "port": port,
+                "dbname": db_name,
+                "user": user,
+                "password": pwd
+            }
+
+            with open(config_path, "w", encoding="utf-8") as f:
+                json.dump(cfg_json, f, indent=4, ensure_ascii=False)
+
+            InfoBar.success("Thành công", "Kết nối PostgreSQL thành công! Đã lưu cấu hình.", parent=self,
+                            position=InfoBarPosition.TOP_RIGHT, duration=4000)
+
+        except Exception as e:
+            err_msg = str(e)
+            if "password authentication failed" in err_msg:
+                InfoBar.error("Lỗi xác thực", "Sai mật khẩu hoặc tài khoản (User)!", parent=self,
+                              position=InfoBarPosition.TOP_RIGHT)
+            elif "timeout" in err_msg.lower():
+                InfoBar.error("Lỗi mạng",
+                              "Không tìm thấy Máy chủ. Kiểm tra lại IP hoặc Tường lửa (Port 5432) trên máy chủ.",
+                              parent=self, position=InfoBarPosition.TOP_RIGHT)
+            else:
+                InfoBar.error("Lỗi kết nối", f"Không thể kết nối. Chi tiết: {err_msg[:50]}...", parent=self,
+                              position=InfoBarPosition.TOP_RIGHT)
+        finally:
+            self.card_save_server.setEnabled(True)
+
     # ============================================================
     # CÁC GROUP KHÁC
     # ============================================================
@@ -199,10 +412,7 @@ class SettingsPage(ScrollArea):
 
         self.card_db_path = SettingCard(FIF.FOLDER, "Đường dẫn Database", "Vị trí lưu file SQLite nội bộ", self.grp_db)
         self.txt_db_path = FluentLineEdit(self.card_db_path)
-        # Sửa thành đường dẫn thật
-        appdata = os.getenv('LOCALAPPDATA')
-        db_path = PathManager.get_db_path()
-        self.txt_db_path.setText(db_path)
+        self.txt_db_path.setText(PathManager.get_db_path())
         self.txt_db_path.setFixedWidth(300)
         self.txt_db_path.setReadOnly(True)
         self.card_db_path.hBoxLayout.addWidget(self.txt_db_path, 0, Qt.AlignmentFlag.AlignRight)
@@ -217,7 +427,6 @@ class SettingsPage(ScrollArea):
             FIF.SYNC, "Tự động sao lưu", "Tự động sao lưu mỗi khi tắt phần mềm",
             configItem=None, parent=self.grp_db
         )
-        # Sử dụng boolean parsing an toàn
         auto_bk_val = cfg.get("auto_backup", "true")
         self.card_auto_bk.setChecked(str(auto_bk_val).lower() == "true")
         self.card_auto_bk.checkedChanged.connect(lambda c: cfg.set("auto_backup", c))
@@ -233,7 +442,7 @@ class SettingsPage(ScrollArea):
         self.card_com = SettingCard(FIF.EDIT, "Cổng giao tiếp", "Cổng COM kết nối máy xét nghiệm", self.grp_device)
         self.cb_com = ComboBox(self.card_com)
         self.cb_com.addItems(["COM1", "COM2", "COM3", "TCP/IP"])
-        self.cb_com.setCurrentText(cfg.get("lis_port", "COM1"))
+        self.cb_com.setCurrentText(str(cfg.get("lis_port", "COM1")))
         self.cb_com.currentTextChanged.connect(lambda t: cfg.set("lis_port", t))
         self.cb_com.setFixedWidth(150)
         self.card_com.hBoxLayout.addWidget(self.cb_com, 0, Qt.AlignmentFlag.AlignRight)
@@ -242,7 +451,7 @@ class SettingsPage(ScrollArea):
         self.card_protocol = SettingCard(FIF.TAG, "Giao thức truyền", "Chuẩn giao tiếp dữ liệu", self.grp_device)
         self.cb_protocol = ComboBox(self.card_protocol)
         self.cb_protocol.addItems(["ASTM 1394", "HL7 v2.5", "Ký tự phân cách (|)"])
-        self.cb_protocol.setCurrentText(cfg.get("protocol", "ASTM 1394"))
+        self.cb_protocol.setCurrentText(str(cfg.get("protocol", "ASTM 1394")))
         self.cb_protocol.currentTextChanged.connect(lambda t: cfg.set("protocol", t))
         self.cb_protocol.setFixedWidth(150)
         self.card_protocol.hBoxLayout.addWidget(self.cb_protocol, 0, Qt.AlignmentFlag.AlignRight)
@@ -253,11 +462,11 @@ class SettingsPage(ScrollArea):
         self.vbox.addWidget(self.grp_device)
 
     def _init_report_group(self):
-        self.grp_report = SettingCardGroup("Cấu hình Báo cáo", self.view)
+        self.grp_report = SettingCardGroup("Cấu hình Báo cáo & Quy tắc QC", self.view)
 
         self.card_lab_name = SettingCard(FIF.EDIT, "Tên đơn vị", "Tiêu đề hiển thị trên phiếu in", self.grp_report)
         self.txt_lab_name = FluentLineEdit(self.card_lab_name)
-        self.txt_lab_name.setText(cfg.get("lab_name", ""))
+        self.txt_lab_name.setText(str(cfg.get("lab_name", "")))
         self.txt_lab_name.editingFinished.connect(lambda: cfg.set("lab_name", self.txt_lab_name.text()))
         self.txt_lab_name.setFixedWidth(400)
         self.card_lab_name.hBoxLayout.addWidget(self.txt_lab_name, 0, Qt.AlignmentFlag.AlignRight)
@@ -268,8 +477,18 @@ class SettingsPage(ScrollArea):
         )
         self.card_logo.clicked.connect(self._on_select_logo)
 
+        self.card_westgard = SwitchSettingCard(
+            FIF.INFO, "Westgard Đa mức (Multi-level)",
+            "Áp dụng luật chéo (cross-level) giữa L1, L2, L3. Tắt đi để đánh giá độc lập từng mức (phù hợp Lab nhỏ).",
+            configItem=None, parent=self.grp_report
+        )
+        wg_val = cfg.get("strict_westgard", "true")
+        self.card_westgard.setChecked(str(wg_val).lower() == "true")
+        self.card_westgard.checkedChanged.connect(lambda c: cfg.set("strict_westgard", c))
+
         self.grp_report.addSettingCard(self.card_lab_name)
         self.grp_report.addSettingCard(self.card_logo)
+        self.grp_report.addSettingCard(self.card_westgard)
         self.vbox.addWidget(self.grp_report)
 
     def _init_ui_group(self):
@@ -277,7 +496,7 @@ class SettingsPage(ScrollArea):
         self.card_theme = SettingCard(FIF.BRUSH, "Chế độ màu", "Giao diện Sáng / Tối", self.grp_ui)
         self.cb_theme = ComboBox(self.card_theme)
         self.cb_theme.addItems(["Sáng (Light)", "Tối (Dark)", "Theo hệ thống"])
-        self.cb_theme.setCurrentText(cfg.get("theme_mode", "Theo hệ thống"))
+        self.cb_theme.setCurrentText(str(cfg.get("theme_mode", "Theo hệ thống")))
         self.cb_theme.setFixedWidth(180)
         self.cb_theme.currentTextChanged.connect(self._on_theme_changed)
         self.card_theme.hBoxLayout.addWidget(self.cb_theme, 0, Qt.AlignmentFlag.AlignRight)
@@ -299,8 +518,8 @@ class SettingsPage(ScrollArea):
         self.grp_about = SettingCardGroup("Thông tin phần mềm", self.view)
 
         self.card_app_info = PrimaryPushSettingCard(
-            "Kiểm tra cập nhật", FIF.INFO, "QC Lab Manager",
-            "Phiên bản: 1.0.0 (Hybrid Edition) | © 2026 Developed by Nguyễn Hùng", self.grp_about
+            "Kiểm tra bản mới", FIF.UPDATE, "Cập nhật phần mềm",
+            f"Phiên bản hiện tại: v{CURRENT_VERSION} | Tự động kiểm tra và tải xuống bản vá mới nhất", self.grp_about
         )
         self.card_app_info.clicked.connect(self._on_check_update)
 
@@ -323,48 +542,6 @@ class SettingsPage(ScrollArea):
     # ============================================================
     # SLOTS & LOGIC
     # ============================================================
-    def _save_server_config(self):
-        host = self.txt_host.text().strip()
-        port = self.txt_port.text().strip()
-        db_name = self.txt_dbname.text().strip()
-        user = self.txt_user.text().strip()
-        pwd = self.txt_pass.text().strip()
-
-        # 1. Hiển thị trạng thái đang thử nghiệm
-        self.card_save_server.setEnabled(False)
-        InfoBar.info("Đang kết nối...", "Đang thử nghiệm kết nối tới PostgreSQL, vui lòng chờ...", parent=self,
-                     duration=2000)
-
-        # 2. Test kết nối
-        connection_url = f"postgresql+psycopg2://{user}:{pwd}@{host}:{port}/{db_name}"
-
-        try:
-            # Connect thử với timeout ngắn (3s)
-            engine = create_engine(connection_url, connect_args={"connect_timeout": 3})
-            with engine.connect() as conn:
-                pass  # Nếu vượt qua dòng này là thành công
-
-            # 3. Lưu nếu kết nối thành công
-            cfg.set("db/host", host)
-            cfg.set("db/port", port)
-            cfg.set("db/dbname", db_name)
-            cfg.set("db/user", user)
-            cfg.set("db/password", base64.b64encode(pwd.encode()).decode())
-
-            InfoBar.success(
-                "Kết nối thành công!",
-                "Thông tin Server đã được lưu. Dữ liệu sẽ bắt đầu đồng bộ lên Server này.",
-                parent=self, duration=4000
-            )
-        except Exception as e:
-            InfoBar.error(
-                "Lỗi kết nối Server",
-                f"Không thể kết nối. Vui lòng kiểm tra lại IP, Port và Mật khẩu.\nChi tiết: {str(e)[:50]}...",
-                parent=self, duration=5000
-            )
-        finally:
-            self.card_save_server.setEnabled(True)
-
     def _on_backup_db(self):
         file_path, _ = QFileDialog.getSaveFileName(self, "Lưu file Backup", "Backup_QC.bak", "Backup Files (*.bak)")
         if file_path:
@@ -390,7 +567,28 @@ class SettingsPage(ScrollArea):
         dialog.exec()
 
     def _on_check_update(self):
-        InfoBar.info("Cập nhật", "Bạn đang sử dụng phiên bản mới nhất (v1.0.1).", parent=self, duration=2500)
+        if not HAS_UPDATER:
+            InfoBar.error("Thiếu Module", "Chưa tìm thấy hệ thống Updater (app/core/updater.py).", parent=self.window())
+            return
+
+        InfoBar.info("Đang kết nối...", "Hệ thống đang kiểm tra phiên bản mới trên máy chủ.", parent=self.window(),
+                     duration=2000)
+
+        self.checker = UpdateCheckerThread()
+        self.checker.result_ready.connect(self._on_check_result)
+        self.checker.error_occurred.connect(self._on_check_error)
+        self.checker.start()
+
+    def _on_check_result(self, update_data):
+        if update_data:
+            dialog = UpdateDialog(update_data, self.window())
+            dialog.exec()
+        else:
+            InfoBar.success("Thành công", f"Bạn đang sử dụng phiên bản mới nhất (v{CURRENT_VERSION}).",
+                            parent=self.window())
+
+    def _on_check_error(self, err):
+        InfoBar.error("Lỗi mạng", f"Không thể lấy thông tin bản cập nhật: {err}", parent=self.window(), duration=4000)
 
     def _on_feedback(self):
-        QDesktopServices.openUrl(QUrl("mailto:thanhhung@gmail.com?subject=Feedback QC Lab"))
+        QDesktopServices.openUrl(QUrl("mailto:thanhhung1512@gmail.com?subject=Feedback QC Lab"))

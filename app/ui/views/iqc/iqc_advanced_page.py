@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-app/features/iqc/iqc_advanced_page.py
-(FINAL CLEAN VERSION)
+//iqc/iqc_advanced_page.py
+
 Container chính: Tích hợp tất cả các module phân tích nâng cao và cấu hình.
 """
 

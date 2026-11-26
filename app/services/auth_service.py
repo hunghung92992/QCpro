@@ -83,8 +83,12 @@ class AuthService:
         if not user_data:
             return {"ok": False, "reason": "Tài khoản không tồn tại"}
 
-        if not user_data.get("is_active", 1):
+        # Chặn đăng nhập nếu tài khoản bị khóa (0) hoặc đã xóa (-1)
+        is_active = user_data.get("is_active", 1)
+        if is_active == 0:
             return {"ok": False, "reason": "Tài khoản bị khóa"}
+        elif is_active == -1:
+            return {"ok": False, "reason": "Tài khoản không tồn tại"}
 
         stored_hash = user_data.get("password_hash")
         stored_salt = user_data.get("salt")
@@ -92,7 +96,8 @@ class AuthService:
         if not stored_hash:
             return {"ok": False, "reason": "Lỗi dữ liệu mật khẩu"}
 
-        ok = False
+        # KIỂM TRA MẬT KHẨU (ĐÃ VÁ LỖ HỔNG)
+        is_password_correct = False
         migrated = False
         new_hash = None
 
@@ -101,19 +106,23 @@ class AuthService:
                 stored_hash = stored_hash.encode('utf-8')
 
             if stored_hash.startswith(b"$2"):
-                ok = bcrypt.checkpw(plain_password.encode('utf-8'), stored_hash)
+                # Mật khẩu mới dùng bcrypt
+                is_password_correct = bcrypt.checkpw(plain_password.encode('utf-8'), stored_hash)
             else:
-                ok = self._verify_legacy(plain_password, stored_salt, stored_hash)
-                if ok:
+                # Mật khẩu cũ
+                is_password_correct = self._verify_legacy(plain_password, stored_salt, stored_hash)
+                if is_password_correct:
                     migrated = True
                     new_hash = self._hash_password_bcrypt(plain_password)
         except Exception as e:
             print(f"❌ Auth Hash Error: {e}")
-            ok = False
+            is_password_correct = False
 
-        if not ok:
+        # QUYẾT ĐỊNH ĐĂNG NHẬP
+        if not is_password_correct:
             return {"ok": False, "reason": "Sai mật khẩu"}
 
+        # Nếu mật khẩu cũ đúng, cập nhật lên bcrypt
         if migrated and new_hash:
             self._update_hash(user_data["id"], new_hash)
 
@@ -122,10 +131,14 @@ class AuthService:
     def get_user_by_username(self, username: str) -> Optional[Dict[str, Any]]:
         db = self._get_db()
         try:
-            user = db.query(User).filter(User.username == username, User.sync_flag != 2).first()
+            # Truy vấn loại bỏ các tài khoản chờ xóa (sync_flag=2) và đã xóa mềm (is_active=-1)
+            user = db.query(User).filter(
+                User.username == username,
+                User.sync_flag != 2,
+                User.is_active != -1
+            ).first()
             return self._user_to_dict(user)
         except Exception as e:
-            # Bắt buộc in lỗi ra màn hình để debug
             print(f"❌ [AuthService] Crash ngầm khi truy vấn User '{username}': {e}")
             return None
         finally:
@@ -145,7 +158,8 @@ class AuthService:
     def list_users(self, search_term: Optional[str] = None) -> List[Dict[str, Any]]:
         db = self._get_db()
         try:
-            query = db.query(User).filter(User.sync_flag != 2)
+            # [FIXED] Lọc bỏ các tài khoản chờ xóa và đã xóa mềm (-1)
+            query = db.query(User).filter(User.sync_flag != 2, User.is_active != -1)
 
             if search_term:
                 term = f"%{search_term}%"
@@ -163,7 +177,7 @@ class AuthService:
             db.close()
 
     def create_user(self, username: str, password: str, role: str, department: str, fullname: str, is_active: bool) -> \
-    Dict[str, Any]:
+            Dict[str, Any]:
         if not username or not role: return {"ok": False, "reason": "Thiếu thông tin."}
 
         pw_to_hash = password if password else DEFAULT_PASSWORD
@@ -174,8 +188,24 @@ class AuthService:
         try:
             exist = db.query(User).filter(User.username == username).first()
             if exist:
-                return {"ok": False, "reason": "Tên đăng nhập đã tồn tại"}
+                # Kiểm tra xem tài khoản này có đang ở trạng thái "Đã xóa mềm" (-1) không?
+                current_status = getattr(exist, 'is_active', getattr(exist, 'active', 0))
 
+                if current_status == -1:
+                    # TRƯỜNG HỢP HỒI SINH: Ghi đè thông tin mới và kích hoạt lại
+                    exist.password_hash = hashed_pw_str
+                    exist.fullname = fullname
+                    exist.role = role
+                    exist.department_id = department
+                    exist.is_active = 1 if is_active else 0
+                    exist.sync_flag = 1
+                    db.commit()
+                    return {"ok": True, "reason": "Đã khôi phục tài khoản bị xóa trước đó."}
+                else:
+                    # TRƯỜNG HỢP ĐANG HOẠT ĐỘNG HOẶC BỊ KHÓA: Báo lỗi trùng lặp
+                    return {"ok": False, "reason": "Tên đăng nhập đã tồn tại"}
+
+            # TRƯỜNG HỢP TẠO MỚI HOÀN TOÀN
             new_user = User(
                 username=username,
                 password_hash=hashed_pw_str,
@@ -248,7 +278,10 @@ class AuthService:
         try:
             user = db.query(User).filter(User.id == str(user_id)).first()
             if user:
-                user.is_active = 1 - (getattr(user, 'is_active', getattr(user, 'active', 0)))
+                # [FIXED] Chuyển đổi an toàn giữa 0 và 1, tránh tính sai khi trạng thái là -1
+                current_status = getattr(user, 'is_active', getattr(user, 'active', 0))
+                user.is_active = 0 if current_status == 1 else 1
+
                 user.sync_flag = 1
                 db.commit()
                 return {"ok": True}
@@ -268,11 +301,11 @@ class AuthService:
             if user:
                 user.sync_flag = 2
 
-                # Cập nhật trạng thái an toàn
+                # [FIXED] Dùng -1 để đánh dấu là Đã Xóa Mềm
                 if hasattr(user, 'is_active'):
-                    user.is_active = 0
+                    user.is_active = -1
                 elif hasattr(user, 'active'):
-                    user.active = 0
+                    user.active = -1
 
                 db.commit()
                 return {"ok": True}
@@ -283,17 +316,20 @@ class AuthService:
         finally:
             db.close()
 
-    def update_user_access(self, user_id: str, access_json_str: str) -> bool:
+    def update_user_access(self, user_id: str, access_json: str) -> bool:
+        """Cập nhật quyền truy cập (chuỗi JSON) cho user"""
         db = self._get_db()
         try:
             user = db.query(User).filter(User.id == str(user_id)).first()
-            if user:
-                user.access_control = access_json_str
-                user.sync_flag = 1
-                db.commit()
-                return True
-            return False
-        except:
+            if not user:
+                return False
+
+            user.access_control = access_json
+            user.sync_flag = 1  # Đánh dấu cần đồng bộ lên server
+            db.commit()
+            return True
+        except Exception as e:
+            print(f"Lỗi cập nhật quyền: {e}")
             db.rollback()
             return False
         finally:

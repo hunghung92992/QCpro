@@ -74,12 +74,13 @@ class UserDialog(QDialog):
             self.department.addItem("--- Chọn phòng ban ---", "")
 
             for d in deps:
-                # Lấy tên phòng ban an toàn (dù d là Object hay Dict)
+                # Lấy tên và ID phòng ban an toàn
                 name = getattr(d, 'name', None) or d.get('name')
+                dept_id = getattr(d, 'id', None) or d.get('id')
 
-                # Logic cũ của bạn: Text = Name, Data = Name
-                if name:
-                    self.department.addItem(name, name)
+                # ✅ Cập nhật: Text hiển thị là Name, Dữ liệu ngầm là ID
+                if name and dept_id:
+                    self.department.addItem(name, userData=str(dept_id))
 
         except Exception as e:
             print(f"UserDialog Error: Không thể load phòng ban - {e}")
@@ -108,16 +109,18 @@ class UserDialog(QDialog):
         self.vbox.addWidget(self.btns)
 
     def get_data(self) -> Dict[str, Any]:
-        # Dùng currentText() để lấy tên phòng ban (Logic cũ)
-        dept_val = self.department.currentText()
-        if dept_val == "--- Chọn phòng ban ---" or "Lỗi" in dept_val:
-            dept_val = ""
+        # ✅ Lấy currentData() (là ID phòng ban) thay vì currentText()
+        dept_id_val = self.department.currentData()
+
+        # Nếu không chọn gì hoặc item đầu tiên (có data là chuỗi rỗng "")
+        if not dept_id_val:
+            dept_id_val = None  # Truyền None để lưu NULL vào DB nếu user không thuộc phòng nào
 
         data = {
             "username": self.username.text().strip(),
             "fullname": self.fullname.text().strip(),
             "role": self.role.currentText(),
-            "department": dept_val,
+            "department": dept_id_val,
             "is_active": 1 if self.active.isChecked() else 0
         }
         if not self.is_edit:
@@ -130,16 +133,19 @@ class UserDialog(QDialog):
         self.fullname.setText(user_data['fullname'] or "")
         self.role.setCurrentText(user_data['role'])
 
-        # Tìm và set index cho Department dựa trên Text
-        current_dept = user_data.get('department') or ""
-        idx = self.department.findText(current_dept)
-        if idx >= 0:
-            self.department.setCurrentIndex(idx)
+        # ✅ Tìm và set index cho Department dựa trên Data (ID)
+        # BẠN CẦN CHẮC CHẮN AuthService trả về 'department_id'
+        current_dept_id = user_data.get('department_id')
+
+        if current_dept_id:
+            idx = self.department.findData(str(current_dept_id))
+            if idx >= 0:
+                self.department.setCurrentIndex(idx)
+            else:
+                # Nếu không tìm thấy ID, có thể chọn mục mặc định
+                self.department.setCurrentIndex(0)
         else:
-            # Nếu không tìm thấy (do tên phòng bị đổi), thêm tạm vào để hiển thị
-            if current_dept:
-                self.department.addItem(current_dept, current_dept)
-                self.department.setCurrentText(current_dept)
+            self.department.setCurrentIndex(0)
 
         self.active.setChecked(bool(user_data['is_active']))
 

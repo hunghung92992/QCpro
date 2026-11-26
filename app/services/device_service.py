@@ -12,7 +12,7 @@ import logging
 from datetime import timezone
 from typing import List, Dict, Any, Optional, Tuple
 
-from sqlalchemy import desc, text
+from sqlalchemy import desc
 from sqlalchemy.orm import Session, joinedload
 
 # App Imports
@@ -28,30 +28,11 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+
 class DeviceService:
     def __init__(self):
-        # Lấy tên bảng chính xác từ Model để xử lý Migration
+        # Đã loại bỏ _ensure_maintenance_columns để tránh lỗi Database is locked
         self.table_name = Device.__tablename__
-        self._ensure_maintenance_columns()
-
-    def _ensure_maintenance_columns(self):
-        """Kiểm tra và thêm cột bảo trì vào đúng bảng nếu chưa có."""
-        session = SessionLocal()
-        try:
-            # Kiểm tra cột trên bảng thật
-            session.execute(text(f"SELECT maintenance_cycle FROM {self.table_name} LIMIT 1"))
-        except Exception:
-            session.rollback()
-            try:
-                # Thêm cột nếu thiếu
-                session.execute(text(f"ALTER TABLE {self.table_name} ADD COLUMN maintenance_cycle INTEGER DEFAULT 0"))
-                session.execute(text(f"ALTER TABLE {self.table_name} ADD COLUMN last_maintenance_date TEXT"))
-                session.commit()
-                logger.info(f"[DeviceService] Đã thêm cột bảo trì vào bảng {self.table_name}")
-            except Exception as e:
-                logger.warning(f"[DeviceService] Migration Info: {e}")
-        finally:
-            session.close()
 
     # ==========================================
     # 1. QUẢN LÝ DANH MỤC & THIẾT BỊ (CRUD)
@@ -73,10 +54,10 @@ class DeviceService:
         """Lấy thông tin 1 thiết bị."""
         session = SessionLocal()
         try:
-            dev = session.query(Device).filter(Device.id == str(device_id)).first()
+            dev = session.query(Device).filter(Device.id == str(device_id), Device.active != -1).first()
             if dev: return dev
             # Fallback tìm theo Code
-            return session.query(Device).filter(Device.code == str(device_id)).first()
+            return session.query(Device).filter(Device.code == str(device_id), Device.active != -1).first()
         except Exception as e:
             logger.error(f"[DeviceService] Lỗi lấy thiết bị: {e}")
             return None
@@ -87,7 +68,8 @@ class DeviceService:
         """Lấy danh sách thiết bị. Sử dụng ORM chuẩn."""
         session = SessionLocal()
         try:
-            query = session.query(Device).options(joinedload(Device.department)).filter(Device.active == 1)
+            # [FIXED] Lọc bỏ các thiết bị đã xóa mềm (-1)
+            query = session.query(Device).options(joinedload(Device.department)).filter(Device.active != -1)
 
             if filters:
                 if 'department_id' in filters and filters['department_id']:
@@ -97,7 +79,8 @@ class DeviceService:
                     query = query.filter((Device.name.ilike(kw)) | (Device.code.ilike(kw)))
 
             # Sắp xếp
-            devices = query.order_by(desc(Device.created_at) if hasattr(Device, 'created_at') else desc(Device.id)).all()
+            devices = query.order_by(
+                desc(Device.created_at) if hasattr(Device, 'created_at') else desc(Device.id)).all()
 
             result = []
             for dev in devices:
@@ -126,7 +109,8 @@ class DeviceService:
 
                     # Bảo trì
                     "maintenance_cycle": getattr(dev, 'maintenance_cycle', 0) or 0,
-                    "last_maintenance_date": getattr(dev, 'last_maintenance_date', '') or ''
+                    "last_maintenance_date": getattr(dev, 'last_maintenance_date', '') or '',
+                    "active": getattr(dev, 'active', 1)
                 }
                 result.append(d)
             return result
@@ -139,17 +123,45 @@ class DeviceService:
     def create_device(self, data: dict) -> Tuple[bool, str]:
         session = SessionLocal()
         try:
-            if data.get('code'):
-                exists = session.query(Device).filter(Device.code == data['code'], Device.active == 1).first()
-                if exists: return False, f"Mã máy '{data['code']}' đã tồn tại!"
-
-            # Xử lý giá trị bảo trì (chấp nhận cả key cũ và mới)
-            cycle = data.get('maintenance_cycle') if data.get('maintenance_cycle') is not None else data.get('maint_cycle')
+            cycle = data.get('maintenance_cycle') if data.get('maintenance_cycle') is not None else data.get(
+                'maint_cycle')
             last_date = data.get('last_maintenance_date') or data.get('last_maint')
 
+            if data.get('code'):
+                exists = session.query(Device).filter(Device.code == data['code']).first()
+                if exists:
+                    # [FIXED] Thuật toán Hồi sinh máy bị xóa
+                    current_status = getattr(exists, 'active', 1)
+                    if current_status == -1:
+                        exists.name = data.get('name', exists.name)
+                        exists.model = data.get('model')
+                        exists.protocol = data.get('protocol')
+                        exists.department_id = data.get('department_id')
+                        exists.note = data.get('note')
+                        exists.connection_type = data.get('conn_type')
+                        exists.file_path = data.get('file_path')
+                        exists.ip_address = data.get('ip')
+                        exists.ip_port = data.get('port')
+                        exists.com_port = data.get('serial_port')
+                        exists.baudrate = data.get('baudrate')
+                        exists.parity = data.get('parity')
+                        exists.stop_bits = data.get('stopbits', 1)
+                        exists.data_bits = data.get('data_bits', 8)
+                        exists.maintenance_cycle = int(cycle or 0)
+                        exists.last_maintenance_date = last_date
+
+                        exists.active = 1
+                        exists.sync_flag = 1
+                        exists.updated_at = datetime.datetime.now(timezone.utc)
+                        session.commit()
+                        return True, "Đã khôi phục và cập nhật thiết bị bị xóa trước đó!"
+                    else:
+                        return False, f"Mã máy '{data['code']}' đã tồn tại và đang hoạt động!"
+
+            # TRƯỜNG HỢP TẠO MỚI HOÀN TOÀN
             new_dev = Device(
                 id=str(uuid.uuid4()),
-                name=data['name'],
+                name=data.get('name', 'Máy xét nghiệm'),
                 code=data.get('code'),
                 model=data.get('model'),
                 protocol=data.get('protocol'),
@@ -188,27 +200,32 @@ class DeviceService:
             dev = session.query(Device).filter(Device.id == str(dev_id)).first()
             if not dev: return False, "Không tìm thấy thiết bị!"
 
-            dev.name = data['name']
-            dev.code = data.get('code')
-            dev.model = data.get('model')
-            dev.protocol = data.get('protocol')
-            dev.department_id = data.get('department_id')
-            dev.note = data.get('note')
-            dev.connection_type = data.get('conn_type')
-            dev.file_path = data.get('file_path')
-            dev.ip_address = data.get('ip')
-            dev.ip_port = data.get('port')
-            dev.com_port = data.get('serial_port')
-            dev.baudrate = data.get('baudrate')
-            dev.parity = data.get('parity')
-            dev.stop_bits = data.get('stopbits', 1)
-            dev.data_bits = data.get('data_bits', 8)
+            # [FIXED] Dùng .get() để tránh KeyError nếu data thiếu key
+            dev.name = data.get('name', dev.name)
+            dev.code = data.get('code', dev.code)
+            dev.model = data.get('model', dev.model)
+            dev.protocol = data.get('protocol', dev.protocol)
+            dev.department_id = data.get('department_id', dev.department_id)
+            dev.note = data.get('note', dev.note)
 
-            cycle = data.get('maintenance_cycle') if data.get('maintenance_cycle') is not None else data.get('maint_cycle')
+            dev.connection_type = data.get('conn_type', dev.connection_type)
+            dev.file_path = data.get('file_path', dev.file_path)
+            dev.ip_address = data.get('ip', dev.ip_address)
+            dev.ip_port = data.get('port', dev.ip_port)
+            dev.com_port = data.get('serial_port', dev.com_port)
+            dev.baudrate = data.get('baudrate', dev.baudrate)
+            dev.parity = data.get('parity', dev.parity)
+            dev.stop_bits = data.get('stopbits', dev.stop_bits)
+            dev.data_bits = data.get('data_bits', dev.data_bits)
+
+            cycle = data.get('maintenance_cycle') if data.get('maintenance_cycle') is not None else data.get(
+                'maint_cycle')
             last_date = data.get('last_maintenance_date') or data.get('last_maint')
 
-            dev.maintenance_cycle = int(cycle or 0)
-            dev.last_maintenance_date = last_date
+            if cycle is not None:
+                dev.maintenance_cycle = int(cycle)
+            if last_date is not None:
+                dev.last_maintenance_date = last_date
 
             if data.get('updated_by'):
                 dev.updated_by = data.get('updated_by')
@@ -229,7 +246,7 @@ class DeviceService:
         try:
             dev = session.query(Device).filter(Device.id == str(dev_id)).first()
             if dev:
-                dev.active = 0
+                dev.active = -1  # [FIXED] Dùng -1 cho trạng thái Đã Xóa Mềm
                 dev.sync_flag = 2
                 dev.updated_at = datetime.datetime.now(timezone.utc)
                 session.commit()

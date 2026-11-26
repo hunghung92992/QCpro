@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
 """
 app/features/eqa/eqa_master_data_dialog.py
-Dialog quản lý Master Data cho EQA: Nhà cung cấp (Provider) và Chương trình (Program).
-(CONVERTED TO FLUENT UI - LOGIC PRESERVED)
+Dialog quản lý Master Data cho EQA: Nhà cung cấp -> Chương trình -> Thông số xét nghiệm.
+(CONVERTED TO FLUENT UI - 3 PANES LAYOUT)
 """
 from __future__ import annotations
-from typing import Optional, Dict, Any, List, Tuple
+from typing import Optional, Dict, Any,List
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -25,17 +25,16 @@ from qfluentwidgets import (
 from app.services.eqa_service import EQAService
 
 
+# ============================================================================
+# DIALOG: THÊM/SỬA CHƯƠNG TRÌNH
+# ============================================================================
 class EQAProgramDialog(MessageBoxBase):
-    """Dialog thêm/sửa Chương trình (Program) - Fluent UI."""
-
-    def __init__(self, parent: QWidget, provider_id: int, program_data: Optional[Dict[str, Any]] = None):
+    def __init__(self, parent: QWidget, provider_id: str, program_data: Optional[Dict[str, Any]] = None):
         super().__init__(parent)
         self.titleLabel = SubtitleLabel("Thêm/Sửa Chương trình EQA", self)
-
         self.provider_id = provider_id
         self._data = program_data or {}
 
-        # UI Components
         self.viewLayout.addWidget(self.titleLabel)
 
         self.txt_name = LineEdit()
@@ -44,19 +43,16 @@ class EQAProgramDialog(MessageBoxBase):
 
         self.txt_code = LineEdit()
         self.txt_code.setText(self._data.get("code", ""))
-        self.txt_code.setPlaceholderText("Mã chương trình (Ví dụ: VEQAS-CHEM)")
+        self.txt_code.setPlaceholderText("Mã CT (Ví dụ: VEQAS-CHEM)")
 
-        # Layout
         form = QFormLayout()
         form.addRow("Tên Chương trình*", self.txt_name)
         form.addRow("Mã (Code)", self.txt_code)
         self.viewLayout.addLayout(form)
 
-        # Buttons configuration
         self.yesButton.setText("Lưu")
         self.cancelButton.setText("Hủy")
 
-        # Custom validation logic
         try:
             self.yesButton.clicked.disconnect()
         except:
@@ -65,7 +61,6 @@ class EQAProgramDialog(MessageBoxBase):
 
     def _check_and_accept(self):
         if not self.txt_name.text().strip():
-            # Dùng QMessageBox chuẩn để chặn modal
             QMessageBox.warning(self, "Thiếu thông tin", "Tên chương trình là bắt buộc.")
             return
         self.accept()
@@ -80,22 +75,63 @@ class EQAProgramDialog(MessageBoxBase):
 
 
 # ============================================================================
-# DIALOG CHÍNH (MASTER DATA)
+# DIALOG: THÊM/SỬA THÔNG SỐ (PARAMETERS)
 # ============================================================================
+class EQAParamDialog(MessageBoxBase):
+    def __init__(self, parent: QWidget, param_data: Optional[Dict[str, Any]] = None):
+        super().__init__(parent)
+        self.titleLabel = SubtitleLabel("Thêm/Sửa Thông số Xét nghiệm", self)
+        self._data = param_data or {}
 
+        self.viewLayout.addWidget(self.titleLabel)
+
+        self.txt_analyte = LineEdit()
+        self.txt_analyte.setText(self._data.get("analyte", ""))
+        self.txt_analyte.setPlaceholderText("Ví dụ: GLU, CHO, AST...")
+
+        self.txt_unit = LineEdit()
+        self.txt_unit.setText(self._data.get("unit", ""))
+        self.txt_unit.setPlaceholderText("Ví dụ: mmol/L, U/L...")
+
+        form = QFormLayout()
+        form.addRow("Thông số (Analyte)*", self.txt_analyte)
+        form.addRow("Đơn vị (Unit)", self.txt_unit)
+        self.viewLayout.addLayout(form)
+
+        self.yesButton.setText("Lưu")
+        self.cancelButton.setText("Hủy")
+
+        try:
+            self.yesButton.clicked.disconnect()
+        except:
+            pass
+        self.yesButton.clicked.connect(self._check_and_accept)
+
+    def _check_and_accept(self):
+        if not self.txt_analyte.text().strip():
+            QMessageBox.warning(self, "Thiếu thông tin", "Tên thông số là bắt buộc.")
+            return
+        self.accept()
+
+    def get_values(self) -> Dict[str, str]:
+        return {
+            "analyte": self.txt_analyte.text().strip(),
+            "unit": self.txt_unit.text().strip()
+        }
+
+
+# ============================================================================
+# DIALOG CHÍNH (MASTER DATA) - 3 PANES
+# ============================================================================
 class EQAMasterDataDialog(QDialog):
-    """
-    Quản lý danh mục EQA (Provider & Program).
-    """
-
     def __init__(self, parent=None, eqa_service: Optional[EQAService] = None):
         super().__init__(parent)
-        self.setWindowTitle("Quản lý Danh mục EQA (Provider & Program)")
-        self.resize(1000, 650)  # Tăng kích thước chút để đẹp hơn với CardWidget
+        self.setWindowTitle("Quản lý Danh mục EQA (Provider - Program - Parameters)")
+        self.resize(1200, 700)  # Mở rộng bề ngang để chứa 3 cột thoải mái
 
-        # Service
         self.eqa_service = eqa_service or EQAService()
-        self.current_provider_id: Optional[int] = None
+        self.current_provider_id: Optional[str] = None
+        self.current_program_id: Optional[str] = None
 
         self._build_ui()
         self._wire_events()
@@ -106,10 +142,9 @@ class EQAMasterDataDialog(QDialog):
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(10)
 
-        # ========== LEFT: Providers (Master) ==========
+        # ========== CỘT 1: PROVIDERS ==========
         left_card = CardWidget(self)
         left_layout = QVBoxLayout(left_card)
-
         left_layout.addWidget(StrongBodyLabel("Nhà cung cấp (Provider)", self))
 
         self.list_providers = ListWidget(self)
@@ -120,20 +155,16 @@ class EQAMasterDataDialog(QDialog):
         self.btn_prov_add = PrimaryPushButton(FIF.ADD, "Thêm", self)
         self.btn_prov_edit = PushButton(FIF.EDIT, "Sửa", self)
         self.btn_prov_del = PushButton(FIF.DELETE, "Xoá", self)
-
-        btn_bar_left.addWidget(self.btn_prov_add)
-        btn_bar_left.addWidget(self.btn_prov_edit)
+        btn_bar_left.addWidget(self.btn_prov_add);
+        btn_bar_left.addWidget(self.btn_prov_edit);
         btn_bar_left.addWidget(self.btn_prov_del)
-
         left_layout.addLayout(btn_bar_left)
 
-        # ========== RIGHT: Programs (Detail) ==========
-        right_card = CardWidget(self)
-        right_layout = QVBoxLayout(right_card)
+        # ========== CỘT 2: PROGRAMS ==========
+        center_card = CardWidget(self)
+        center_layout = QVBoxLayout(center_card)
+        center_layout.addWidget(StrongBodyLabel("Chương trình EQA", self))
 
-        right_layout.addWidget(StrongBodyLabel("Chương trình EQA của Provider", self))
-
-        # Bảng Programs
         self.table_programs = TableWidget(self)
         self.table_programs.setColumnCount(3)
         self.table_programs.setHorizontalHeaderLabels(["ID", "Tên Chương trình", "Mã Code"])
@@ -143,45 +174,70 @@ class EQAMasterDataDialog(QDialog):
         self.table_programs.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.table_programs.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self.table_programs.verticalHeader().hide()
+        self.table_programs.setColumnHidden(0, True)  # Ẩn cột ID cho đẹp
         self.table_programs.setBorderVisible(True)
+        center_layout.addWidget(self.table_programs)
 
-        right_layout.addWidget(self.table_programs)
-
-        # Nút Programs
-        btn_bar_right = QHBoxLayout()
+        btn_bar_center = QHBoxLayout()
         self.btn_prog_add = PrimaryPushButton(FIF.ADD, "Thêm CT", self)
         self.btn_prog_edit = PushButton(FIF.EDIT, "Sửa CT", self)
         self.btn_prog_del = PushButton(FIF.DELETE, "Xoá CT", self)
+        btn_bar_center.addWidget(self.btn_prog_add);
+        btn_bar_center.addWidget(self.btn_prog_edit);
+        btn_bar_center.addWidget(self.btn_prog_del)
+        center_layout.addLayout(btn_bar_center)
 
-        btn_bar_right.addWidget(self.btn_prog_add)
-        btn_bar_right.addWidget(self.btn_prog_edit)
-        btn_bar_right.addWidget(self.btn_prog_del)
+        # ========== CỘT 3: PARAMETERS ==========
+        right_card = CardWidget(self)
+        right_layout = QVBoxLayout(right_card)
+        right_layout.addWidget(StrongBodyLabel("Thông số Xét nghiệm & Đơn vị", self))
 
+        self.table_params = TableWidget(self)
+        self.table_params.setColumnCount(2)
+        self.table_params.setHorizontalHeaderLabels(["Thông số", "Đơn vị"])
+        self.table_params.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table_params.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table_params.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table_params.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.table_params.verticalHeader().hide()
+        self.table_params.setBorderVisible(True)
+        right_layout.addWidget(self.table_params)
+
+        btn_bar_right = QHBoxLayout()
+        self.btn_param_add = PrimaryPushButton(FIF.ADD, "Thêm TS", self)
+        self.btn_param_edit = PushButton(FIF.EDIT, "Sửa TS", self)
+        self.btn_param_del = PushButton(FIF.DELETE, "Xóa TS", self)
+        btn_bar_right.addWidget(self.btn_param_add);
+        btn_bar_right.addWidget(self.btn_param_edit);
+        btn_bar_right.addWidget(self.btn_param_del)
         right_layout.addLayout(btn_bar_right)
 
-        # --- Kết thúc Layout ---
-        root.addWidget(left_card, 1)
-        root.addWidget(right_card, 2)
+        # --- Ghép Layout ---
+        root.addWidget(left_card, 2)
+        root.addWidget(center_card, 3)
+        root.addWidget(right_card, 3)
 
     def _wire_events(self):
-        # Providers
-        self.list_providers.itemSelectionChanged.connect(self._on_provider_changed)
+        self.list_providers.itemSelectionChanged.connect(self._on_provider_selected)
         self.btn_prov_add.clicked.connect(self._add_provider)
         self.btn_prov_edit.clicked.connect(self._edit_provider)
         self.btn_prov_del.clicked.connect(self._delete_provider)
 
-        # Programs
+        self.table_programs.itemSelectionChanged.connect(self._on_program_selected)
         self.btn_prog_add.clicked.connect(self._add_program)
         self.btn_prog_edit.clicked.connect(self._edit_program)
         self.table_programs.doubleClicked.connect(lambda: self._edit_program())
         self.btn_prog_del.clicked.connect(self._delete_program)
 
-    # ============================================================================
-    # PROVIDER LOGIC (Master)
-    # ============================================================================
+        self.btn_param_add.clicked.connect(self._add_param)
+        self.btn_param_edit.clicked.connect(self._edit_param)
+        self.table_params.doubleClicked.connect(lambda: self._edit_param())
+        self.btn_param_del.clicked.connect(self._delete_param)
 
+    # ============================================================================
+    # PROVIDER LOGIC (Cột 1)
+    # ============================================================================
     def reload_providers(self):
-        """Tải lại danh sách Provider."""
         self.list_providers.clear()
         providers = self.eqa_service.list_providers()
         for p in providers:
@@ -189,162 +245,172 @@ class EQAMasterDataDialog(QDialog):
             item.setData(Qt.UserRole, p["id"])
             self.list_providers.addItem(item)
 
-        self.table_programs.setRowCount(0)
         self.current_provider_id = None
-        if self.list_providers.count() > 0:
-            self.list_providers.setCurrentRow(0)
+        self._reload_programs()
 
-    def _on_provider_changed(self):
-        """Cập nhật ID và tải Programs khi Provider thay đổi."""
-        selected_items = self.list_providers.selectedItems()
-        if selected_items:
-            self.current_provider_id = selected_items[0].data(Qt.UserRole)
-            self._reload_programs()
-        else:
-            self.current_provider_id = None
-            self.table_programs.setRowCount(0)
+    def _on_provider_selected(self):
+        selected = self.list_providers.selectedItems()
+        self.current_provider_id = selected[0].data(Qt.UserRole) if selected else None
+        self._reload_programs()
 
     def _add_provider(self):
-        name, ok = QInputDialog.getText(self, "Thêm Provider", "Tên Nhà cung cấp:")
+        name, ok = QInputDialog.getText(self, "Thêm", "Tên Nhà cung cấp:")
         if not ok or not name.strip(): return
-
-        result = self.eqa_service.upsert_provider(name.strip())
-        if result:
-            InfoBar.success("Thành công", f"Đã thêm Provider: {name.strip()}", parent=self)
+        if self.eqa_service.upsert_provider(name.strip()):
+            InfoBar.success("Thành công", f"Đã thêm: {name.strip()}", parent=self)
             self.reload_providers()
         else:
-            InfoBar.error("Lỗi", "Không thể thêm Provider (Có thể tên đã tồn tại).", parent=self)
+            InfoBar.error("Lỗi", "Tên có thể đã tồn tại.", parent=self)
 
     def _edit_provider(self):
-        prov_id = self.current_provider_id
-        if not prov_id:
-            InfoBar.warning("Chú ý", "Vui lòng chọn Provider để sửa.", parent=self)
-            return
-
+        if not self.current_provider_id: return
         current_name = self.list_providers.selectedItems()[0].text()
-        name, ok = QInputDialog.getText(self, "Sửa Provider", "Tên Nhà cung cấp:", text=current_name)
+        name, ok = QInputDialog.getText(self, "Sửa", "Tên Nhà cung cấp:", text=current_name)
         if not ok or not name.strip(): return
-
-        result = self.eqa_service.upsert_provider(name.strip(), prov_id)
-        if result:
-            InfoBar.success("Thành công", "Đã cập nhật Provider.", parent=self)
+        if self.eqa_service.upsert_provider(name.strip(), self.current_provider_id):
+            InfoBar.success("Thành công", "Đã cập nhật.", parent=self)
             self.reload_providers()
-        else:
-            InfoBar.error("Lỗi", "Không thể cập nhật Provider (Có thể tên đã tồn tại).", parent=self)
 
     def _delete_provider(self):
-        prov_id = self.current_provider_id
-        if not prov_id: return
-
-        if QMessageBox.question(self, "Xác nhận Xóa", "Xóa Provider này và toàn bộ Chương trình liên quan?",
-                                QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
-            return
-
-        if self.eqa_service.delete_provider(prov_id):
-            InfoBar.success("Thành công", "Đã xóa Provider.", parent=self)
-            self.reload_providers()
-        else:
-            InfoBar.error("Lỗi", "Không thể xóa Provider.", parent=self)
-
-    # ============================================================================
-    # PROGRAM LOGIC (Detail)
-    # ============================================================================
-
-    def _reload_programs(self):
-        """Tải lại danh sách Programs cho Provider hiện tại."""
-        self.table_programs.setRowCount(0)
         if not self.current_provider_id: return
+        if QMessageBox.question(self, "Xóa", "Xóa Provider này và toàn bộ Chương trình?",
+                                QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes: return
+        if self.eqa_service.delete_provider(self.current_provider_id):
+            InfoBar.success("Thành công", "Đã xóa.", parent=self)
+            self.reload_providers()
 
+    # ============================================================================
+    # PROGRAM LOGIC (Cột 2)
+    # ============================================================================
+    def _reload_programs(self):
+        self.table_programs.setRowCount(0)
+        self.current_program_id = None
+        self._reload_params()  # Xóa luôn bảng thông số
+
+        if not self.current_provider_id: return
         programs = self.eqa_service.list_programs(self.current_provider_id)
         self.table_programs.setRowCount(len(programs))
-
         for r, p in enumerate(programs):
             self.table_programs.setItem(r, 0, QTableWidgetItem(str(p["id"])))
             self.table_programs.setItem(r, 1, QTableWidgetItem(p["name"]))
             self.table_programs.setItem(r, 2, QTableWidgetItem(p["code"] or ""))
-
-            # Lưu ID vào Item 0 (ẩn nếu cần) hoặc dùng data để an toàn
             self.table_programs.item(r, 0).setData(Qt.UserRole, p["id"])
 
-        self.table_programs.resizeColumnsToContents()
+    def _on_program_selected(self):
+        row = self.table_programs.currentRow()
+        if row >= 0:
+            self.current_program_id = self.table_programs.item(row, 0).data(Qt.UserRole)
+        else:
+            self.current_program_id = None
+        self._reload_params()
 
     def _add_program(self):
-        prov_id = self.current_provider_id
-        if not prov_id:
-            InfoBar.warning("Chú ý", "Vui lòng chọn Provider trước.", parent=self)
-            return
-
-        dlg = EQAProgramDialog(self, prov_id)
-        if dlg.exec() != 1: return  # MessageBoxBase returns 1
-
+        if not self.current_provider_id: return InfoBar.warning("Chú ý", "Chọn Provider trước.", parent=self)
+        dlg = EQAProgramDialog(self, self.current_provider_id)
+        if dlg.exec() != 1: return
         data = dlg.get_values()
-
-        result = self.eqa_service.upsert_program(
-            data["provider_id"], data["name"], data["code"]
-        )
-        if result:
-            InfoBar.success("Thành công", "Đã thêm Chương trình.", parent=self)
+        if self.eqa_service.upsert_program(data["provider_id"], data["name"], data["code"]):
             self._reload_programs()
-        else:
-            InfoBar.error("Lỗi", "Không thể thêm Chương trình (Có thể tên đã tồn tại).", parent=self)
 
     def _edit_program(self):
-        prov_id = self.current_provider_id
         row = self.table_programs.currentRow()
-        if not prov_id or row < 0:
-            InfoBar.warning("Chú ý", "Vui lòng chọn Chương trình để sửa.", parent=self)
-            return
-
-        # Lấy ID từ data đã lưu ở cột 0
-        item0 = self.table_programs.item(row, 0)
-        if item0 and item0.data(Qt.UserRole):
-            prog_id = item0.data(Qt.UserRole)
-        else:
-            # Fallback
-            try:
-                prog_id = int(item0.text())
-            except:
-                return
-
-        program_data = {
-            "id": prog_id,
-            "name": self.table_programs.item(row, 1).text(),
-            "code": self.table_programs.item(row, 2).text()
-        }
-
-        dlg = EQAProgramDialog(self, prov_id, program_data)
+        if not self.current_provider_id or row < 0: return
+        prog_id = self.table_programs.item(row, 0).data(Qt.UserRole)
+        program_data = {"id": prog_id, "name": self.table_programs.item(row, 1).text(),
+                        "code": self.table_programs.item(row, 2).text()}
+        dlg = EQAProgramDialog(self, self.current_provider_id, program_data)
         if dlg.exec() != 1: return
-
         data = dlg.get_values()
-
-        result = self.eqa_service.upsert_program(
-            data["provider_id"], data["name"], data["code"], data["id"]
-        )
-        if result:
-            InfoBar.success("Thành công", "Đã cập nhật Chương trình.", parent=self)
+        if self.eqa_service.upsert_program(data["provider_id"], data["name"], data["code"], data["id"]):
             self._reload_programs()
-        else:
-            InfoBar.error("Lỗi", "Không thể cập nhật Chương trình.", parent=self)
 
     def _delete_program(self):
         row = self.table_programs.currentRow()
         if row < 0: return
+        prog_id = self.table_programs.item(row, 0).data(Qt.UserRole)
+        if QMessageBox.question(self, "Xóa", "Xóa Chương trình này?",
+                                QMessageBox.Yes | QMessageBox.No) == QMessageBox.Yes:
+            if self.eqa_service.delete_program(prog_id): self._reload_programs()
 
-        item0 = self.table_programs.item(row, 0)
-        if item0 and item0.data(Qt.UserRole):
-            prog_id = item0.data(Qt.UserRole)
-        else:
+    # ============================================================================
+    # PARAMETER LOGIC (Cột 3)
+    # ============================================================================
+    def _reload_params(self):
+        self.table_params.setRowCount(0)
+        if not self.current_program_id: return
+
+        params = self.eqa_service.get_param_templates(self.current_program_id)
+        self.table_params.setRowCount(len(params))
+        for r, p in enumerate(params):
+            self.table_params.setItem(r, 0, QTableWidgetItem(p["analyte"]))
+            self.table_params.setItem(r, 1, QTableWidgetItem(p["unit"]))
+
+    def _get_current_params_from_ui(self) -> List[Dict]:
+        """Lấy toàn bộ dữ liệu đang có trên bảng Thông số để chuẩn bị ghi đè"""
+        params = []
+        for r in range(self.table_params.rowCount()):
+            analyte = self.table_params.item(r, 0).text()
+            unit = self.table_params.item(r, 1).text()
+            params.append({"analyte": analyte, "unit": unit})
+        return params
+
+    def _add_param(self):
+        if not self.current_program_id:
+            return InfoBar.warning("Chú ý", "Vui lòng chọn Chương trình trước.", parent=self)
+
+        dlg = EQAParamDialog(self)
+        if dlg.exec() == 1:
+            new_param = dlg.get_values()
+            current_params = self._get_current_params_from_ui()
+
+            # Kiểm tra trùng lặp
+            if any(p["analyte"].lower() == new_param["analyte"].lower() for p in current_params):
+                return InfoBar.error("Trùng lặp", f"Thông số {new_param['analyte']} đã tồn tại!", parent=self)
+
+            current_params.append(new_param)
             try:
-                prog_id = int(item0.text())
-            except:
-                return
+                self.eqa_service.save_param_templates_overwrite(self.current_program_id, current_params)
+                self._reload_params()
+                InfoBar.success("Thành công", "Đã thêm thông số.", parent=self)
+            except Exception as e:
+                QMessageBox.critical(self, "Lỗi", str(e))
 
-        if QMessageBox.question(self, "Xác nhận Xóa", "Xóa Chương trình này?",
-                                QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
-            return
+    def _edit_param(self):
+        row = self.table_params.currentRow()
+        if row < 0: return
 
-        if self.eqa_service.delete_program(prog_id):
-            InfoBar.success("Thành công", "Đã xóa Chương trình.", parent=self)
-            self._reload_programs()
-        else:
-            InfoBar.error("Lỗi", "Không thể xóa Chương trình.", parent=self)
+        current_params = self._get_current_params_from_ui()
+        old_data = current_params[row]
+
+        dlg = EQAParamDialog(self, old_data)
+        if dlg.exec() == 1:
+            new_param = dlg.get_values()
+
+            # Check trùng nếu đổi tên
+            if new_param["analyte"].lower() != old_data["analyte"].lower():
+                if any(p["analyte"].lower() == new_param["analyte"].lower() for p in current_params):
+                    return InfoBar.error("Trùng lặp", f"Thông số {new_param['analyte']} đã tồn tại!", parent=self)
+
+            current_params[row] = new_param
+            try:
+                self.eqa_service.save_param_templates_overwrite(self.current_program_id, current_params)
+                self._reload_params()
+                InfoBar.success("Thành công", "Đã sửa thông số.", parent=self)
+            except Exception as e:
+                QMessageBox.critical(self, "Lỗi", str(e))
+
+    def _delete_param(self):
+        row = self.table_params.currentRow()
+        if row < 0: return
+
+        analyte = self.table_params.item(row, 0).text()
+        if QMessageBox.question(self, "Xóa", f"Xóa thông số {analyte}?",
+                                QMessageBox.Yes | QMessageBox.No) == QMessageBox.Yes:
+            current_params = self._get_current_params_from_ui()
+            current_params.pop(row)
+            try:
+                self.eqa_service.save_param_templates_overwrite(self.current_program_id, current_params)
+                self._reload_params()
+                InfoBar.success("Thành công", "Đã xóa thông số.", parent=self)
+            except Exception as e:
+                QMessageBox.critical(self, "Lỗi", str(e))

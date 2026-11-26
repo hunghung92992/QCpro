@@ -8,7 +8,7 @@
 - Fix UUID handling in Edit/Delete
 """
 from __future__ import annotations
-
+import pandas as pd
 from typing import Optional, Dict, Any, List, Tuple
 import getpass
 import json ,os
@@ -26,7 +26,8 @@ from PySide6.QtWidgets import (
     QDateEdit, QTabWidget, QDialogButtonBox, QHeaderView,
     QTableWidget, QTableWidgetItem, QComboBox, QLineEdit,
     QStyledItemDelegate, QMenu, QStyleOptionViewItem,
-    QAbstractItemView, QFrame, QStyle, QFileDialog
+    QAbstractItemView, QFrame, QStyle, QFileDialog,
+    QApplication  # <--- [THÊM DÒNG NÀY ĐỂ UPDATE GIAO DIỆN KHI CHẠY NẶNG]
 )
 import xlsxwriter
 from app.ui.dialogs.standard_capa_dialog import StandardCapaDialog
@@ -36,7 +37,7 @@ from app.utils.qt_compat import (
     combo_find_text_ci, clear_combo
 )
 
-from app.core.database_orm import get_db_connection
+from app.utils.security_ui import SecurityUI
 from qfluentwidgets import (
     InfoBar,           # <--- THÊM DÒNG NÀY
     # <--- (Nên thêm cái này để chỉnh vị trí thông báo)
@@ -53,12 +54,30 @@ from app.services.device_service import DeviceService
 # Helpers
 from app.utils.validators import to_float_safe as _to_float, to_bool_safe as _to_bool
 
-# Note: Ensure check_westgard_multilevel is available in westgard module
+# ============================================================================
+# 🌟 BỘ NÃO WESTGARD (IMPORT AN TOÀN CHỐNG CRASH)
+# ============================================================================
+try:
+    from app.utils.westgard import eval_rules, get_highest_priority_violation
+except ImportError:
+    # noinspection PyUnusedLocal
+    def eval_rules(*args, **kwargs): return {"violated": []}
+    # noinspection PyUnusedLocal
+    def get_highest_priority_violation(*args, **kwargs): return "OK"
+
 try:
     from app.utils.westgard import check_westgard_multilevel
 except ImportError:
-    def check_westgard_multilevel(current, history, rules):
-        return {}
+    try:
+        from app.utils.westgard import eval_multilevel
+        # noinspection PyUnusedLocal
+        def check_westgard_multilevel(current, history, rules):
+            return eval_multilevel(current)
+    except ImportError:
+        # noinspection PyUnusedLocal
+        def check_westgard_multilevel(current, history, rules): return {}
+        # noinspection PyUnusedLocal
+        def eval_multilevel(*args, **kwargs): return {}
 
 # Import CAPA Dialog (Optional)
 try:
@@ -359,6 +378,7 @@ def _convert_value(value: float, from_unit: str, to_unit: str, test_code: str) -
 
 def _make_ro_item(text: str = "") -> QTableWidgetItem:
     it = QTableWidgetItem(text)
+    # noinspection PyTypeChecker
     it.setFlags(Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled)
     return it
 
@@ -416,6 +436,8 @@ class IQCInputPage(QWidget):
         self.username = username or getpass.getuser()
         self.fullname = fullname or self.username
         self.role = (role or "user").upper()
+        # 🌟 BƯỚC 1: THÊM DÒNG NÀY ĐỂ NHẬN DIỆN VIEWER 🌟
+        self.is_viewer = (self.role == "VIEWER")
         self.current_department_name = department or ""
         self.input_font = QFont("Segoe UI", IQCInputPage.INPUT_FONT_SIZE)
 
@@ -440,6 +462,9 @@ class IQCInputPage(QWidget):
         self.timer_validation.timeout.connect(self._update_live_validation)
         self.timer_validation.start(1500)
         self._reload_history()
+        # Đặt ở cuối cùng của hàm __init__:
+        if getattr(self, 'is_viewer', False):
+            SecurityUI.enforce_viewer_mode(self)
 
     def _build_ui(self):
         root = QVBoxLayout(self)
@@ -532,10 +557,25 @@ class IQCInputPage(QWidget):
         self.b_get_device = QPushButton("📥 Lấy từ Máy")
         self.b_get_device.setMinimumHeight(32)
 
-        self.b_import_excel = QPushButton("📗 Nhập Excel")
+        # =========================================================
+        # 🌟 [THAY THẾ] NÚT NHẬP EXCEL VỚI MENU 3 LỰA CHỌN 🌟
+        # =========================================================
+        self.b_import_excel = QPushButton("📗 Nhập Excel ▾")
         self.b_import_excel.setMinimumHeight(32)
         self.b_import_excel.setStyleSheet("color: #2E7D32; border: 1px solid #2E7D32;")
-        self.b_import_excel.clicked.connect(self._on_import_excel_clicked)
+
+        excel_menu = QMenu(self)
+        action_template = excel_menu.addAction("📥 Tải file mẫu (Template)")
+        excel_menu.addSeparator()
+        action_import_single = excel_menu.addAction("📝 Nhập 1 Ngày (Bơm lên Giao diện)")
+        action_import_bulk = excel_menu.addAction("🚀 Nhập Nhiều Ngày (Lưu thẳng Database)")
+        self.b_import_excel.setMenu(excel_menu)
+
+        # Kết nối tín hiệu
+        action_template.triggered.connect(self._export_excel_template)
+        action_import_single.triggered.connect(self._import_excel_data_single_day)
+        action_import_bulk.triggered.connect(self._import_excel_data_bulk)
+        # =========================================================
 
         self.b_load_test = QPushButton("Tải Test theo LOT")
         self.b_load_test.setMinimumHeight(32)
@@ -548,6 +588,13 @@ class IQCInputPage(QWidget):
         row4.addWidget(self.b_import_excel)
         row4.addWidget(self.b_load_test)
         row4.addWidget(self.b_save)
+        # 🌟 BƯỚC 2.1: TÀNG HÌNH CÁC NÚT THAO TÁC NẾU LÀ VIEWER 🌟
+        if getattr(self, 'is_viewer', False):
+            self.b_get_device.setVisible(False)
+            self.b_import_excel.setVisible(False)
+            self.b_load_test.setVisible(False)
+            self.b_save.setVisible(False)
+        # ========================================================
 
         header_layout.addWidget(header_grp)
         header_layout.addLayout(row4)
@@ -559,6 +606,11 @@ class IQCInputPage(QWidget):
         self.tbl.verticalHeader().setVisible(False)
         self.tbl.setShowGrid(True)
         self.tbl.setAlternatingRowColors(True)
+        # ========================================================
+        # 🌟 BƯỚC 2.2: ĐÓNG BĂNG BẢNG KHÔNG CHO GÕ SỐ (VIEWER) 🌟
+        if getattr(self, 'is_viewer', False):
+            self.tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        # ========================================================
         input_layout.addWidget(self.tbl, 1)
 
         self.lbl_summary = QLabel("Sẵn sàng")
@@ -671,57 +723,276 @@ class IQCInputPage(QWidget):
         history_layout.addLayout(btns_hist)
         self.tab_widget.addTab(history_tab, "Lịch sử Nhập")
 
-    # --- [MỚI] LOGIC NHẬP EXCEL ---
-    def _on_import_excel_clicked(self):
-        """Mở dialog nhập Excel dựa trên Mapping"""
-        # 1. Chọn Lot hiện tại
-        current_lot = get_combo_id(self.cb_l1) or get_combo_id(self.cb_l2) or get_combo_id(self.cb_l3)
-        if not current_lot:
-            QMessageBox.warning(self, "Chú ý", "Vui lòng chọn ít nhất một LOT ở phần L1/L2/L3 để nhập liệu vào.")
+    # ========================================================================
+    # 🌟 BỘ CÔNG CỤ NHẬP EXCEL TOÀN DIỆN (SINGLE & BULK) 🌟
+    # ========================================================================
+    def _export_excel_template(self):
+        """1. Xuất file mẫu chứa cột Ngày"""
+        if self.tbl.rowCount() == 0:
+            QMessageBox.warning(self, "Cảnh báo",
+                                "Vui lòng bấm 'Tải Test theo LOT' để tạo danh sách xét nghiệm làm mẫu trước.")
             return
 
-        # 2. Tìm ID của Lot đó trong DB
-        # Logic: lấy ID từ cache _lots_cache hoặc query lại
-        lot_id = None
-        # ... (Cần logic lấy lot_id chính xác, tạm thời giả sử người dùng chọn L1)
-        # Để đơn giản, ta tìm trong cache
-        found = False
-        for lvl in ['L1', 'L2', 'L3']:
-            for l_info in self._lots_cache.get(lvl, []):
-                if l_info['lot_no'] == current_lot:
-                    lot_id = l_info['id']  # Cache đã có ID
-                    found = True
-                    break
-            if found: break
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, "Lưu file mẫu Excel",
+            f"IQC_Template_{QDate.currentDate().toString('yyyyMMdd')}.xlsx",
+            "Excel Files (*.xlsx)"
+        )
+        if not file_path: return
 
-        if not lot_id:
-            # Fallback tìm trong DB
-            l_obj = self.catalog_service.search_lots(lot=current_lot)
-            if l_obj: lot_id = l_obj[0]['id']
+        try:
+            workbook = xlsxwriter.Workbook(file_path)
+            worksheet = workbook.add_worksheet("IQC Data")
 
-        if not lot_id:
-            QMessageBox.warning(self, "Lỗi", "Không tìm thấy thông tin LOT trong hệ thống.")
+            fmt_header = workbook.add_format(
+                {'bold': True, 'bg_color': '#0067C0', 'font_color': 'white', 'border': 1, 'align': 'center'})
+            fmt_cell = workbook.add_format({'border': 1, 'align': 'left'})
+            fmt_date = workbook.add_format({'border': 1, 'align': 'center', 'bg_color': '#E8F5E9'})
+            fmt_input = workbook.add_format({'bg_color': '#FFF9C4', 'border': 1})
+
+            headers = ["Date (YYYY-MM-DD)", "Test Code", "Unit", "Result L1", "Result L2", "Result L3"]
+            for col, h in enumerate(headers):
+                worksheet.write(0, col, h, fmt_header)
+
+            worksheet.set_column(0, 0, 18)
+            worksheet.set_column(1, 5, 15)
+
+            # Lấy Test Code từ lưới và Ngày đang chọn trên UI làm mẫu
+            current_date_str = self.ed_date.date().toString('yyyy-MM-dd')
+            for r in range(self.tbl.rowCount()):
+                test_code = self.tbl.item(r, 0).text() if self.tbl.item(r, 0) else ""
+                unit = self.tbl.item(r, 1).text() if self.tbl.item(r, 1) else ""
+
+                worksheet.write(r + 1, 0, current_date_str, fmt_date)
+                worksheet.write(r + 1, 1, test_code, fmt_cell)
+                worksheet.write(r + 1, 2, unit, fmt_cell)
+                worksheet.write(r + 1, 3, "", fmt_input)
+                worksheet.write(r + 1, 4, "", fmt_input)
+                worksheet.write(r + 1, 5, "", fmt_input)
+
+            workbook.close()
+            InfoBar.success("Thành công", f"Đã xuất file mẫu tại:\n{file_path}", parent=self)
+            os.startfile(file_path)
+        except Exception as e:
+            QMessageBox.critical(self, "Lỗi", f"Không thể tạo file: {e}")
+
+    def _import_excel_data_single_day(self):
+        """2. Nhập 1 Ngày: Đọc Excel và Bơm số liệu lên lưới giao diện"""
+        if self.tbl.rowCount() == 0:
+            QMessageBox.warning(self, "Cảnh báo",
+                                "Vui lòng bấm 'Tải Test theo LOT' để hiện danh sách xét nghiệm trước khi bơm số liệu.")
             return
 
-        # 3. Mở File Dialog
         file_path, _ = QFileDialog.getOpenFileName(self, "Chọn file QC Excel", "", "Excel Files (*.xlsx *.xls)")
         if not file_path: return
 
-        # 4. Gọi Service nhập
-        # Lưu ý: Hàm này cần được thêm vào iqc_service (tôi sẽ gửi ở bước tiếp theo)
-        # Tạm thời gọi placeholder hoặc nếu bạn đã thêm thì dùng luôn
         try:
-            res = self.iqc_service.import_qc_from_excel(file_path, lot_id)
-            if res.get("success"):
-                QMessageBox.information(self, "Thành công", res.get("msg"))
-                self._reload_history()
-            else:
-                QMessageBox.warning(self, "Thất bại", res.get("msg"))
-        except AttributeError:
-            QMessageBox.warning(self, "Chưa cập nhật",
-                                "Service chưa có hàm import_qc_from_excel. Hãy cập nhật iqc_service.")
+            df = pd.read_excel(file_path)
+            col_map = {str(c).strip().lower(): c for c in df.columns}
+
+            tc_col = col_map.get("test code", col_map.get("test_code"))
+            if not tc_col:
+                QMessageBox.warning(self, "Lỗi", "File Excel không có cột 'Test Code'.")
+                return
+
+            l1_col = col_map.get("result l1", col_map.get("l1"))
+            l2_col = col_map.get("result l2", col_map.get("l2"))
+            l3_col = col_map.get("result l3", col_map.get("l3"))
+
+            imported_count = 0
+            run_type = self.cb_type.currentText().strip().lower()
+            col_step = 3 if run_type in ("quant", "semi") else 2
+
+            for index, row in df.iterrows():
+                tc_val = str(row.get(tc_col, "")).strip().upper()
+                if not tc_val or tc_val == "NAN": continue
+
+                for r in range(self.tbl.rowCount()):
+                    tbl_tc = self.tbl.item(r, 0).text().strip().upper()
+                    if tbl_tc == tc_val:
+                        col_base = 5
+                        # L1
+                        val_l1 = str(row.get(l1_col, "")).strip()
+                        if l1_col and val_l1 and val_l1.upper() != "NAN" and not self.tbl.isColumnHidden(col_base):
+                            self._set_cell_value(r, col_base, val_l1, run_type)
+                            imported_count += 1
+                        col_base += col_step
+
+                        # L2
+                        val_l2 = str(row.get(l2_col, "")).strip()
+                        if l2_col and val_l2 and val_l2.upper() != "NAN" and not self.tbl.isColumnHidden(col_base):
+                            self._set_cell_value(r, col_base, val_l2, run_type)
+                            imported_count += 1
+                        col_base += col_step
+
+                        # L3
+                        val_l3 = str(row.get(l3_col, "")).strip()
+                        if l3_col and val_l3 and val_l3.upper() != "NAN" and not self.tbl.isColumnHidden(col_base):
+                            self._set_cell_value(r, col_base, val_l3, run_type)
+                            imported_count += 1
+                        break
+
+            self._update_live_validation()
+            QMessageBox.information(self, "Hoàn tất",
+                                    f"Đã bơm {imported_count} kết quả lên giao diện.\n\nVui lòng kiểm tra cảnh báo và bấm 'Lưu (Ctrl+S)'.")
+
         except Exception as e:
-            QMessageBox.critical(self, "Lỗi", str(e))
+            QMessageBox.critical(self, "Lỗi đọc file", f"Đã xảy ra lỗi:\n{e}")
+
+    def _import_excel_data_bulk(self):
+        """3. Nhập Sỉ Nhiều Ngày: Đọc Excel, tự tính Westgard và Lưu thẳng DB"""
+        import datetime  # Thêm import ở đầu hàm
+        dep = self.cb_dep.currentText()
+        device = self.cb_device.currentText()
+        if device == "— Chọn thiết bị —": device = ""
+
+        lot_l1, exp_l1 = self._get_selected_header_lot(1)
+        lot_l2, exp_l2 = self._get_selected_header_lot(2)
+        lot_l3, exp_l3 = self._get_selected_header_lot(3)
+
+        if not lot_l1 and not lot_l2 and not lot_l3:
+            QMessageBox.warning(self, "Cảnh báo",
+                                "Vui lòng chọn ít nhất 1 LOT trên Header để gắn cho dữ liệu nhập sỉ.")
+            return
+
+        file_path, _ = QFileDialog.getOpenFileName(self, "Chọn file QC Excel Nhập sỉ", "",
+                                                   "Excel Files (*.xlsx *.xls)")
+        if not file_path: return
+
+        try:
+            InfoBar.info("Đang xử lý...", "Đang tính toán Westgard và đồng bộ vào hệ thống...", parent=self,
+                         duration=3000)
+            QApplication.processEvents()
+
+            df = pd.read_excel(file_path)
+            col_map = {str(c).strip().lower(): c for c in df.columns}
+
+            date_col = col_map.get("date (yyyy-mm-dd)", col_map.get("date", col_map.get("ngày")))
+            tc_col = col_map.get("test code", col_map.get("test_code"))
+            unit_col = col_map.get("unit", col_map.get("đơn vị"))
+
+            if not date_col or not tc_col:
+                QMessageBox.warning(self, "Lỗi",
+                                    "File Excel bắt buộc phải có cột 'Date (YYYY-MM-DD)' và 'Test Code'.")
+                return
+
+            l1_col = col_map.get("result l1", col_map.get("l1"))
+            l2_col = col_map.get("result l2", col_map.get("l2"))
+            l3_col = col_map.get("result l3", col_map.get("l3"))
+
+            df[date_col] = pd.to_datetime(df[date_col], errors='coerce')
+            df = df.dropna(subset=[date_col, tc_col])
+            grouped = df.groupby(df[date_col].dt.date)
+
+            run_type = self.cb_type.currentText().strip().lower()
+            total_saved = 0
+
+            target_cache = {}
+
+            def get_target(tc, lvl, lot):
+                key = (tc, lvl, lot)
+                if key not in target_cache:
+                    target_cache[key] = self.catalog_service.get_target_by_lot(tc, lvl, lot)
+                return target_cache[key]
+
+            def evaluate_result(val_str, tc, lvl, lot):
+                try:
+                    val = float(val_str)
+                    t_data = get_target(tc, lvl, lot)
+                    if not t_data: return 1, "OK", ""
+
+                    mean = float(t_data.get("mean", t_data.get("target_mean", 0)))
+                    sd = float(t_data.get("sd", t_data.get("target_sd", 0)))
+                    if sd == 0: return 1, "OK", ""
+
+                    z = (val - mean) / sd
+                    abs_z = abs(z)
+
+                    if abs_z >= 3: return 0, "1_3s", f"{z:.2f}"
+                    if abs_z >= 2: return 2, "1_2s", f"{z:.2f}"
+                    return 1, "OK", f"{z:.2f}"
+                except:
+                    return 1, "OK", ""
+
+            dep_id = get_combo_id(self.cb_dep)
+
+
+            for date_obj, group in grouped:
+                # Ép kiểu rõ ràng để PyCharm không báo lỗi strftime
+                if isinstance(date_obj, (datetime.date, datetime.datetime)):
+                    run_date_str = date_obj.strftime('%Y-%m-%d')
+                else:
+                    run_date_str = str(date_obj)[:10]
+
+                run_id = self.iqc_service.create_run(run_date_str, self.username, device, dep, levels_count=3,
+                                                     run_type=run_type)
+
+                rows_to_save = []
+                for _, row in group.iterrows():
+                    tc_val = str(row.get(tc_col, "")).strip().upper()
+                    unit_val = str(row.get(unit_col, "")).strip()
+                    if unit_val.upper() == "NAN": unit_val = ""
+
+                    row_payload = {"test_code": tc_val, "unit": unit_val}
+                    has_data = False
+
+                    val_l1 = str(row.get(l1_col, "")).strip()
+                    if l1_col and val_l1 and val_l1.upper() != "NAN" and lot_l1:
+                        pf, vio, sdi = evaluate_result(val_l1, tc_val, "L1", lot_l1)
+                        row_payload.update({"lot_L1": lot_l1, "lot_expiry_L1": exp_l1, "L1": val_l1, "pass_fail_L1": pf,
+                                            "violation_L1": vio, "sdi_L1": sdi})
+                        has_data = True
+
+                    val_l2 = str(row.get(l2_col, "")).strip()
+                    if l2_col and val_l2 and val_l2.upper() != "NAN" and lot_l2:
+                        pf, vio, sdi = evaluate_result(val_l2, tc_val, "L2", lot_l2)
+                        row_payload.update({"lot_L2": lot_l2, "lot_expiry_L2": exp_l2, "L2": val_l2, "pass_fail_L2": pf,
+                                            "violation_L2": vio, "sdi_L2": sdi})
+                        has_data = True
+
+                    val_l3 = str(row.get(l3_col, "")).strip()
+                    if l3_col and val_l3 and val_l3.upper() != "NAN" and lot_l3:
+                        pf, vio, sdi = evaluate_result(val_l3, tc_val, "L3", lot_l3)
+                        row_payload.update({"lot_L3": lot_l3, "lot_expiry_L3": exp_l3, "L3": val_l3, "pass_fail_L3": pf,
+                                            "violation_L3": vio, "sdi_L3": sdi})
+                        has_data = True
+
+                    if has_data: rows_to_save.append(row_payload)
+
+
+                if rows_to_save:
+                    total_saved += self.iqc_service.upsert_results(run_id, rows_to_save, department=dep)
+                    if dep_id:
+                        for r in rows_to_save:
+                            for i in range(1, 4):
+                                if f"L{i}" in r:
+                                    self.schedule_service.mark_run_today(dep_id, None, r["test_code"], i,
+                                                                         run_date_str)
+
+            self._reload_history()
+            self.tab_widget.setCurrentIndex(1)
+            QMessageBox.information(self, "Hoàn tất Nhập Sỉ",
+                                    f"Đã lưu thẳng {total_saved} kết quả vào hệ thống!\nDữ liệu được chia theo Ngày và đánh giá Westgard tự động.")
+
+        except Exception as e:
+            QMessageBox.critical(self, "Lỗi hệ thống", f"Đã xảy ra lỗi nghiêm trọng:\n{e}")
+
+    def _set_cell_value(self, row: int, col: int, val_str: str, run_type: str):
+        """Hàm phụ trợ điền giá trị vào ô lưới Giao diện"""
+        if run_type == "quant":
+            item = self.tbl.item(row, col)
+            if item: item.setText(val_str)
+        elif run_type == "semi":
+            widget = self.tbl.cellWidget(row, col)
+            if isinstance(widget, QComboBox) or isinstance(widget, QLineEdit):
+                widget.setCurrentText(val_str) if hasattr(widget, 'setCurrentText') else widget.setText(val_str)
+        elif run_type == "qual":
+            widget = self.tbl.cellWidget(row, col)
+            if isinstance(widget, QComboBox):
+                if val_str.upper() in ["POS", "1", "POSITIVE", "DƯƠNG TÍNH", "+"]:
+                    set_combo_by_id(widget, 1)
+                elif val_str.upper() in ["NEG", "0", "NEGATIVE", "ÂM TÍNH", "-"]:
+                    set_combo_by_id(widget, 0)
 
     def _on_export_excel(self):
         if self.tbl_hist.rowCount() == 0:
@@ -810,11 +1081,13 @@ class IQCInputPage(QWidget):
         self.tbl.installEventFilter(self)
 
     def eventFilter(self, source, event):
+        from PySide6.QtGui import QKeyEvent
         if source == self.tbl and event.type() == QEvent.Type.KeyPress:
-            key = event.key()
-            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Tab):
-                self._move_to_next_editable_cell()
-                return True
+            if isinstance(event, QKeyEvent):
+                key = event.key()
+                if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Tab):
+                    self._move_to_next_editable_cell()
+                    return True
         return super().eventFilter(source, event)
 
     def _move_to_next_editable_cell(self):
@@ -1135,6 +1408,9 @@ class IQCInputPage(QWidget):
         cb.currentIndexChanged.connect(lambda idx, r=row: self._update_live_validation(specific_row=r))
 
     def _update_live_validation(self, specific_row: Optional[int] = None):
+        """
+        [PHIÊN BẢN ULTIMATE] Tính toán nóng SDI & Áp dụng FULL Westgard (Đơn điểm + Đa điểm + Lịch sử).
+        """
         run_type = (self.cb_type.currentText() or "").strip().lower()
         rows = [specific_row] if specific_row is not None else range(self.tbl.rowCount())
         dep_name = self.cb_dep.currentText()
@@ -1144,6 +1420,9 @@ class IQCInputPage(QWidget):
         count_pass = 0
         count_warn = 0
         count_fail = 0
+
+        # Lấy danh sách luật mặc định nếu DB chưa cài
+        default_rules = {"1_3s", "1_2s", "2_2s", "R_4s", "4_1s", "10_x", "7_t"}
 
         for r in rows:
             test_code = self._get_test_code_at_row(r)
@@ -1158,7 +1437,9 @@ class IQCInputPage(QWidget):
             col_step = 3 if run_type in ("quant", "semi") else 2
             col_base = 5
 
-            # 1. Thu thập dữ liệu và tính toán sơ bộ
+            # =======================================================
+            # 1. ĐÁNH GIÁ ĐƠN MỨC (KẾT HỢP LỊCH SỬ)
+            # =======================================================
             for i in range(1, 4):
                 level_str = f"L{i}"
                 if self.tbl.isColumnHidden(col_base):
@@ -1169,77 +1450,135 @@ class IQCInputPage(QWidget):
                 col_result = col_base
                 result_item = self.tbl.item(r, col_result)
                 val_text = result_item.text().strip() if result_item else ""
-                if val_text: total_checks += 1
 
                 lot_no, lot_exp_str = self._get_selected_header_lot(i)
                 target_data = self.catalog_service.get_target_by_lot(test_code, level_str, lot_no)
                 targets_map[level_str] = target_data
 
                 pre_error_code = None
-                if self.chk_only_valid.isChecked() and lot_exp_str:
-                    exp_date = QDate.fromString(lot_exp_str, "yyyy-MM-dd")
-                    if exp_date.isValid() and exp_date < current_run_date: pre_error_code = "ERR_EXPIRED"
 
-                if run_type == "quant" and val_text and lot_no and target_data and not pre_error_code:
-                    try:
-                        val = _to_float(val_text)
-                        if val is not None:
-                            if val < 0:
-                                pre_error_code = "ERR_NEG"
-                            elif val == 0:
-                                pre_error_code = "ERR_ZERO"
-                            else:
-                                t_mean = _to_float(target_data.get("mean")) or _to_float(target_data.get("target_mean"))
-                                t_sd = _to_float(target_data.get("sd")) or _to_float(target_data.get("target_sd"))
-                                t_unit = target_data.get("unit")
+                if val_text:
+                    total_checks += 1
 
-                                if t_mean is not None and t_sd and t_sd > 0:
-                                    if row_unit and t_unit and row_unit.lower() != t_unit.lower():
-                                        val = _convert_value(val, row_unit, t_unit, test_code)
-                                    z = (val - t_mean) / t_sd
-                                    if abs(z) > 4.5:
-                                        pre_error_code = "ERR_EXTREME"
-                                    else:
+                    if self.chk_only_valid.isChecked() and lot_exp_str:
+                        exp_date = QDate.fromString(lot_exp_str, "yyyy-MM-dd")
+                        if exp_date.isValid() and exp_date < current_run_date:
+                            pre_error_code = "ERR_EXPIRED"
+
+                    if run_type == "quant" and target_data and not pre_error_code:
+                        try:
+                            val = _to_float(val_text)
+                            if val is not None:
+                                if val < 0:
+                                    pre_error_code = "ERR_NEG"
+                                elif val == 0:
+                                    pre_error_code = "ERR_ZERO"
+                                else:
+                                    t_mean = _to_float(target_data.get("mean")) or _to_float(
+                                        target_data.get("target_mean"))
+                                    t_sd = _to_float(target_data.get("sd")) or _to_float(target_data.get("target_sd"))
+                                    t_unit = target_data.get("unit")
+
+                                    if t_mean is not None and t_sd and t_sd > 0:
+                                        if row_unit and t_unit and row_unit.lower() != t_unit.lower():
+                                            val = _convert_value(val, row_unit, t_unit, test_code)
+
+                                        z = (val - t_mean) / t_sd
+                                        abs_z = abs(z)
                                         current_z_scores[level_str] = z
-                    except Exception:
-                        pass
 
-                if pre_error_code: violations_map[level_str] = pre_error_code
+                                        # --- KÉO LỊCH SỬ LÊN SO SÁNH ---
+                                        cache_key = (test_code, level_str, lot_no)
+                                        hist_rows = self._history_cache.get(cache_key, [])
+
+                                        # Nếu Cache chưa có, gọi DB lấy 19 kết quả gần nhất
+                                        if not hist_rows:
+                                            try:
+                                                hist_rows = self.iqc_service.get_history(
+                                                    department=dep_name, test_code=test_code,
+                                                    level=level_str, lot_no=lot_no, limit=19, sort_order="DESC",
+                                                    active_only=True
+                                                )
+                                                self._history_cache[cache_key] = hist_rows
+                                            except:
+                                                pass
+
+                                        # Ráp mảng lịch sử (từ cũ đến mới)
+                                        history_vals = []
+                                        for hr in reversed(hist_rows[:19]):
+                                            v = _to_float(hr.get('value_num'))
+                                            if v is not None:
+                                                history_vals.append(v)
+
+                                        # Nối giá trị vừa gõ vào cuối mảng
+                                        history_vals.append(val)
+
+                                        # Lấy cấu hình luật riêng cho Test này (nếu có)
+                                        rule_cfg = self.rule_service.get_rule(dep_name, test_code,
+                                                                              level_str) if hasattr(self,
+                                                                                                    'rule_service') else None
+                                        rules_list = rule_cfg['rules'].split(',') if rule_cfg and rule_cfg.get(
+                                            'rules') else default_rules
+
+                                        # 🛡️ GỌI "NÃO BỘ" ĐÁNH GIÁ FULL WESTGARD
+                                        wg_result = eval_rules(history_vals, t_mean, t_sd, rules_list)
+                                        violated = wg_result.get("violated", [])
+
+                                        if violated:
+                                            pre_error_code = get_highest_priority_violation(violated)
+                                        else:
+                                            pre_error_code = "OK"
+
+                                        # Ưu tiên bắt lỗi thô bạo (>4SD) nếu Westgard chỉ báo 1_3s
+                                        if abs_z >= 4.0:
+                                            pre_error_code = "ERR_EXTREME"
+
+                        except Exception as e:
+                            print(f"Error quant validation: {e}")
+
+                if pre_error_code:
+                    violations_map[level_str] = pre_error_code
+
                 col_base += col_step
 
-            # 2. Kiểm tra Westgard đa mức (cho Quant)
-            if run_type == "quant" and current_z_scores:
+            # =======================================================
+            # 2. ĐÁNH GIÁ ĐA MỨC CHÉO NHAU (MULTI-LEVEL: L1 so với L2)
+            # =======================================================
+            from PySide6.QtCore import QSettings
+            settings = QSettings("NguyenHung", "QCLabManager")
+            use_multilevel = str(settings.value("strict_westgard", "true")).lower() == "true"
+
+            # 🛑 TRẠM KIỂM SOÁT: Chỉ chạy thuật toán Đa mức nếu Công tắc đang BẬT
+            if use_multilevel and run_type == "quant" and len(current_z_scores) >= 2:
                 history_z_map = {}
-                valid_levels = list(current_z_scores.keys())
-                for lvl in valid_levels:
+                for lvl in current_z_scores.keys():
                     lot = self._get_selected_header_lot(int(lvl[1]))[0]
                     cache_key = (test_code, lvl, lot)
                     hist_rows = self._history_cache.get(cache_key, [])
-                    if not hist_rows:
-                        try:
-                            hist_rows = self.iqc_service.get_history(department=dep_name, test_code=test_code,
-                                                                     level=lvl, lot_no=lot, limit=15, sort_order="DESC",
-                                                                     active_only=True)
-                            self._history_cache[cache_key] = hist_rows
-                        except:
-                            pass
-
                     if hist_rows:
-                        last_rec = hist_rows[0]
-                        h_val = _to_float(last_rec.get('value_num'))
-                        t_data = targets_map[lvl]
-                        if h_val is not None and t_data:
-                            tm = _to_float(t_data.get("mean"))
-                            tsd = _to_float(t_data.get("sd"))
-                            if tm and tsd: history_z_map[lvl] = [(h_val - tm) / tsd]
+                        last_val = _to_float(hist_rows[0].get('value_num'))
+                        t_data = targets_map.get(lvl, {})
+                        tm = _to_float(t_data.get("mean"))
+                        tsd = _to_float(t_data.get("sd"))
+                        if last_val is not None and tm and tsd:
+                            history_z_map[lvl] = [(last_val - tm) / tsd]
 
-                rule_cfg = self.rule_service.get_rule(dep_name, test_code, "L1")
-                rules_list = rule_cfg['rules'].split(',') if rule_cfg else None
-                wg_results = check_westgard_multilevel(current_z_scores, history_z_map, rules_list)
-                for lvl, code in wg_results.items():
-                    if lvl not in violations_map: violations_map[lvl] = code
+                # Gọi Westgard Đa mức
+                rule_cfg = self.rule_service.get_rule(dep_name, test_code, "L1") if hasattr(self,
+                                                                                            'rule_service') else None
+                rules_list = rule_cfg['rules'].split(',') if rule_cfg and rule_cfg.get('rules') else default_rules
 
-            # 3. Cập nhật giao diện từng ô
+                wg_multilevel = check_westgard_multilevel(current_z_scores, history_z_map, rules_list)
+
+                for lvl, m_code in wg_multilevel.items():
+                    current_code = violations_map.get(lvl, "OK")
+                    # Ghi đè nếu lỗi đa mức nghiêm trọng hơn lỗi đơn mức
+                    if current_code in ["OK", "1_2s"] and m_code != "OK":
+                        violations_map[lvl] = m_code
+
+            # =======================================================
+            # 3. CẬP NHẬT MÀU SẮC LÊN BẢNG GIAO DIỆN
+            # =======================================================
             for i in range(1, 4):
                 level_str = f"L{i}"
                 if level_str not in col_indices_map: continue
@@ -1251,11 +1590,8 @@ class IQCInputPage(QWidget):
 
                 target_data = targets_map.get(level_str)
                 result_widget = self.tbl.cellWidget(r, col_result)
-                val_text = ""
-                if isinstance(result_widget, QComboBox):
-                    val_text = result_widget.currentText()
-                elif self.tbl.item(r, col_result):
-                    val_text = self.tbl.item(r, col_result).text()
+                val_text = result_widget.currentText() if isinstance(result_widget, QComboBox) else (
+                    self.tbl.item(r, col_result).text() if self.tbl.item(r, col_result) else "")
 
                 status_msg = ""
                 bg_color = COLOR_INPUT_BG
@@ -1263,8 +1599,6 @@ class IQCInputPage(QWidget):
                 sdi_text = ""
                 tooltip_text = ""
                 action_text = ""
-
-                # Biến lưu mã lỗi để gửi xuống DB (Quan trọng)
                 final_violation_code = "OK"
 
                 if not target_data:
@@ -1272,8 +1606,9 @@ class IQCInputPage(QWidget):
                     bg_color = COLOR_NA_BG
                 elif run_type == "quant":
                     vio_code = violations_map.get(level_str, "OK")
-                    final_violation_code = vio_code  # Lưu mã lỗi (VD: "1_3s")
+                    final_violation_code = vio_code
 
+                    # Delta Check
                     is_delta_warning = False
                     if vio_code == "OK" and level_str in current_z_scores and val_text:
                         lot = self._get_selected_header_lot(i)[0]
@@ -1286,11 +1621,13 @@ class IQCInputPage(QWidget):
                             if last_val is not None and t_sd and abs(curr_val - last_val) > (3 * t_sd):
                                 is_delta_warning = True
 
+                    # Hiển thị theo Rule map
                     rule_info = WESTGARD_RULES_MAP.get(vio_code, WESTGARD_RULES_MAP["Unknown"])
                     if vio_code not in WESTGARD_RULES_MAP and vio_code != "OK":
                         status_msg = f"Lỗi {vio_code.replace('_', '-')}"
                     else:
                         status_msg = rule_info["msg"]
+
                     bg_color = rule_info["color"]
                     tooltip_text = rule_info["desc"]
                     action_text = rule_info.get("action", "")
@@ -1315,43 +1652,29 @@ class IQCInputPage(QWidget):
                         sdi_text = "---"
 
                     if not val_text:
-                        status_msg, bg_color, sdi_text, pass_fail_code = "", COLOR_INPUT_BG, "", None
-                        final_violation_code = ""  # Không có dữ liệu thì không có lỗi
+                        status_msg, bg_color, sdi_text, pass_fail_code, final_violation_code = "", COLOR_INPUT_BG, "", None, ""
 
+                # ... (Semi và Qual giữ nguyên logic của em vì ko xài Westgard) ...
                 elif run_type == "semi":
                     status_msg, bg_color = self._get_semi_validation(val_text, target_data)
                     pass_fail_code = 0 if bg_color == COLOR_FAIL_BG else 1
                     final_violation_code = "FAIL" if pass_fail_code == 0 else "OK"
-
-                    if val_text:
-                        if pass_fail_code == 0:
-                            tooltip_text = "Kết quả không khớp Target."
-                            count_fail += 1
-                        else:
-                            count_pass += 1
+                    if val_text: count_fail += 1 if pass_fail_code == 0 else 0; count_pass += 1 if pass_fail_code == 1 else 0
                 elif run_type == "qual":
                     val = get_combo_id(result_widget) if isinstance(result_widget, QComboBox) else None
                     if val is not None:
                         status_msg, bg_color = self._get_qual_validation(val, target_data)
                         pass_fail_code = 0 if bg_color == COLOR_FAIL_BG else 1
                         final_violation_code = "FAIL" if pass_fail_code == 0 else "OK"
+                        count_fail += 1 if pass_fail_code == 0 else 0;
+                        count_pass += 1 if pass_fail_code == 1 else 0
 
-                        if pass_fail_code == 0:
-                            tooltip_text = "Kết quả định tính sai."
-                            count_fail += 1
-                        else:
-                            count_pass += 1
-                    else:
-                        bg_color = COLOR_INPUT_BG
-
-                # --- CẬP NHẬT UI ITEM ---
+                # --- Vẽ màu lên ô ---
                 item_warn = self.tbl.item(r, col_warn)
                 if item_warn:
                     item_warn.setText(status_msg)
                     if pass_fail_code is not None:
-                        # Lưu Pass/Fail (0, 1, 2)
                         item_warn.setData(Qt.ItemDataRole.UserRole, pass_fail_code)
-                        # [QUAN TRỌNG] Lưu mã lỗi Westgard (VD: "1_3s") vào UserRole + 1
                         item_warn.setData(Qt.ItemDataRole.UserRole + 1, final_violation_code)
 
                     item_warn.setBackground(bg_color)
@@ -1361,7 +1684,9 @@ class IQCInputPage(QWidget):
 
                 if run_type == "quant":
                     item_sdi = self.tbl.item(r, col_sdi)
-                    if item_sdi: item_sdi.setText(sdi_text); item_sdi.setBackground(bg_color)
+                    if item_sdi:
+                        item_sdi.setText(sdi_text)
+                        item_sdi.setBackground(bg_color)
 
                 item_res = self.tbl.item(r, col_result)
                 if item_res: item_res.setBackground(bg_color)
@@ -1370,16 +1695,21 @@ class IQCInputPage(QWidget):
                     if isinstance(result_widget, QComboBox): css += " QAbstractItemView { background-color: white; }"
                     result_widget.setStyleSheet(css)
 
+
+        # 4. TỔNG KẾT BẢNG MÀU CHUNG BÊN DƯỚI
         if total_checks > 0:
             self.lbl_summary.setText(
                 f"Tổng: {total_checks} | ✅ Đạt: {count_pass} | ⚠️ Cảnh báo: {count_warn} | ❌ Lỗi: {count_fail}")
+
             if count_fail > 0:
                 self.lbl_summary.setText(self.lbl_summary.text() + " - Click để lập phiếu CAPA!")
                 self.lbl_summary.setStyleSheet(
                     "background-color: #FFEBEE; padding: 8px 12px; font-weight: 600; border-radius: 4px; color: #D32F2F; border: 1px solid #FFCDD2;")
             elif count_warn > 0:
+                # 👉 [ĐÃ THÊM] Bắt buộc lập CAPA cho cả trường hợp Cảnh báo (Màu cam đậm cho dễ chú ý)
+                self.lbl_summary.setText(self.lbl_summary.text() + " - Click để lập phiếu CAPA!")
                 self.lbl_summary.setStyleSheet(
-                    "background-color: #FFF8E1; padding: 8px 12px; font-weight: 600; border-radius: 4px; color: #F57C00; border: 1px solid #FFE0B2;")
+                    "background-color: #FFF8E1; padding: 8px 12px; font-weight: 600; border-radius: 4px; color: #E65100; border: 1px solid #FFE0B2;")
             else:
                 self.lbl_summary.setStyleSheet(
                     "background-color: #E8F5E9; padding: 8px 12px; font-weight: 600; border-radius: 4px; color: #2E7D32; border: 1px solid #C8E6C9;")
@@ -1387,7 +1717,6 @@ class IQCInputPage(QWidget):
             self.lbl_summary.setText("Sẵn sàng")
             self.lbl_summary.setStyleSheet(
                 "background-color: #F5F5F5; padding: 8px 12px; font-weight: 600; border-radius: 4px; color: #616161; border: 1px solid #E0E0E0;")
-
     def _get_semi_validation(self, result_val: str, target_data: Dict[str, Any]) -> Tuple[str, QBrush]:
         res_str = str(result_val or "").strip().lower()
         if not res_str: return "", COLOR_INPUT_BG
@@ -1792,8 +2121,7 @@ class IQCInputPage(QWidget):
     def _on_save(self):
         dep = self.cb_dep.currentText()
 
-        # [FIX] Lấy Tên thiết bị để lưu vào lịch sử (cho dễ đọc)
-        # ID thiết bị vẫn được dùng ngầm ở nút "Lấy từ máy"
+        # Lấy Tên thiết bị để lưu vào lịch sử
         device = self.cb_device.currentText()
         if not device or device == "— Chọn thiết bị —":
             device = ""
@@ -1803,31 +2131,48 @@ class IQCInputPage(QWidget):
 
         rows_to_save = self._collect_rows_for_save()
         if not rows_to_save:
-            QMessageBox.warning(self, "Thiếu dữ liệu", "Chưa có kết quả.")
+            QMessageBox.warning(self, "Thiếu dữ liệu", "Chưa có kết quả để lưu.")
             return
 
-        if QMessageBox.question(self, "Lưu", f"Lưu {len(rows_to_save)} kết quả?",
+        # 👉 ĐẾM CHÍNH XÁC SỐ LƯỢNG Ô (DỮ LIỆU THỰC TẾ) ĐÃ NHẬP
+        total_results_to_save = 0
+        for r_data in rows_to_save:
+            for lvl in ["L1", "L2", "L3"]:
+                if lvl in r_data or f"cat_{lvl}" in r_data or f"qual_{lvl}" in r_data:
+                    total_results_to_save += 1
+
+        # Hiển thị số lượng ô dữ liệu chuẩn xác lên hộp thoại
+        if QMessageBox.question(self, "Lưu kết quả", f"Bạn muốn lưu {total_results_to_save} kết quả vào hệ thống?",
                                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
 
         try:
+            # 1. Tạo phiên chạy (Run)
             run_id = self.iqc_service.create_run(run_date, self.username, device, dep, levels_count=3,
                                                  run_type=run_type)
+
+            # 2. Lưu các ô có số liệu (Bỏ qua ô trống)
             count = self.iqc_service.upsert_results(run_id, rows_to_save, department=dep)
 
-            # ... (Phần logic đánh dấu lịch còn lại giữ nguyên) ...
+            # 3. Đánh dấu lịch chạy (Chỉ đánh dấu các Level thực sự có nhập số)
             dep_id = get_combo_id(self.cb_dep)
             if dep_id:
                 for r in rows_to_save:
                     for i in range(1, 4):
-                        self.schedule_service.mark_run_today(department_id=dep_id, device_id=None,
-                                                             test_code=r["test_code"], level=i, date=run_date)
+                        lvl_key = f"L{i}"
+                        # [ĐÃ FIX]: Nếu KTV có nhập số ở Level này thì mới xác nhận đã chạy
+                        if lvl_key in r or f"cat_{lvl_key}" in r or f"qual_{lvl_key}" in r:
+                            self.schedule_service.mark_run_today(
+                                department_id=dep_id, device_id=None,
+                                test_code=r["test_code"], level=i, date=run_date
+                            )
 
-            QMessageBox.information(self, "OK", f"Đã lưu {count} kết quả.")
+            QMessageBox.information(self, "Thành công", f"Đã lưu thành công {count} kết quả vào hệ thống.")
             self._reload_history()
             self._clear_table_rows()
+
         except Exception as e:
-            QMessageBox.critical(self, "Lỗi", str(e))
+            QMessageBox.critical(self, "Lỗi khi lưu", f"Lỗi: {str(e)}")
 
     def _reload_history(self):
         dep = self.cb_filter_dep.currentText() if self.cb_filter_dep.currentData() else None
@@ -1850,20 +2195,21 @@ class IQCInputPage(QWidget):
         if status_mode != 0:
             filtered_rows = []
             for r in rows:
-                # Phân tích Note để lấy violation
-                note_raw = r.get("note", "")
-                violation = ""
-                if note_raw and str(note_raw).strip().startswith("{"):
-                    try:
-                        extra = json.loads(note_raw)
-                        violation = extra.get("violation", "")
-                    except:
-                        pass
+                # Tìm mã lỗi thông minh (Ưu tiên thuộc tính violation_rule, nếu không có thì moi từ note)
+                violation = r.get("violation_rule", "")
+                if not violation:
+                    note_raw = r.get("note", "")
+                    if note_raw and str(note_raw).strip().startswith("{"):
+                        try:
+                            extra = json.loads(note_raw)
+                            violation = extra.get("violation", "")
+                        except:
+                            pass
 
                 pass_fail = r.get("pass_fail")
 
-                # Logic xác định Đạt hay Lỗi (Giống hệt logic hiển thị cột 12)
-                is_ok = (pass_fail == 1) or (violation == "OK")
+                # Logic xác định Đạt: Phải pass_fail == 1 VÀ (không có lỗi Westgard hoặc bằng "OK")
+                is_ok = (pass_fail == 1) and (not violation or violation == "OK")
 
                 if status_mode == 1:  # Muốn lấy Đạt
                     if is_ok: filtered_rows.append(r)
@@ -1901,11 +2247,10 @@ class IQCInputPage(QWidget):
             for idx, k in enumerate(cols_val, 3):
                 self.tbl_hist.setItem(i, idx, QTableWidgetItem(str(r.get(k) or "")))
 
-            # --- CỘT CẢNH BÁO (Cột 12) ---
-            # Parse lại note để hiển thị (hoặc có thể tối ưu bằng cách lưu biến tạm ở vòng lặp trên)
+            # --- CỘT CẢNH BÁO (Cột 12) RENDER CHUẨN WESTGARD ---
+            violation = r.get("violation_rule", "")
             note_raw = r.get("note", "")
-            violation = ""
-            if note_raw and str(note_raw).strip().startswith("{"):
+            if not violation and note_raw and str(note_raw).strip().startswith("{"):
                 try:
                     extra = json.loads(note_raw)
                     violation = extra.get("violation", "")
@@ -1913,25 +2258,31 @@ class IQCInputPage(QWidget):
                     pass
 
             pass_fail = r.get("pass_fail")
-            status_text = ""
-            bg_color = QBrush(QColor("transparent"))
-            fg_color = QColor("black")
 
-            # Logic hiển thị (Đồng nhất với logic lọc ở trên)
-            if pass_fail == 1 or violation == "OK":
-                status_text = "Đạt"
-                fg_color = QColor("#2E7D32")
-            else:
-                if violation and violation != "OK":
-                    rule_info = WESTGARD_RULES_MAP.get(violation, WESTGARD_RULES_MAP["Unknown"])
-                    status_text = rule_info["msg"]
-                    bg_color = rule_info["color"]
-                elif pass_fail == 0:
-                    status_text = "Lỗi"
-                    bg_color = COLOR_FAIL_BG
-                elif pass_fail == 2:
-                    status_text = "Cảnh báo"
-                    bg_color = COLOR_WARN_BG
+            # Khởi tạo mặc định là Đạt
+            status_text = "Đạt"
+            bg_color = COLOR_PASS_OK_BG
+            fg_color = QColor("#2E7D32")  # Chữ xanh lá
+
+            # Ghi đè màu sắc nếu có lỗi / cảnh báo
+            if violation and violation != "OK":
+                rule_info = WESTGARD_RULES_MAP.get(violation, WESTGARD_RULES_MAP["Unknown"])
+                status_text = rule_info["msg"]
+                bg_color = rule_info["color"]
+                # Lỗi 1_2s tô chữ cam đậm, các lỗi khác chữ đen
+                if violation == "1_2s":
+                    fg_color = QColor("#E65100")
+                else:
+                    fg_color = QColor("black")
+
+            elif pass_fail == 0:
+                status_text = "Lỗi"
+                bg_color = COLOR_FAIL_BG
+                fg_color = QColor("black")
+            elif pass_fail == 2:
+                status_text = "Cảnh báo"
+                bg_color = COLOR_WARN_BG
+                fg_color = QColor("#E65100")  # Chữ cam đậm
 
             item_status = QTableWidgetItem(status_text)
             item_status.setBackground(bg_color)

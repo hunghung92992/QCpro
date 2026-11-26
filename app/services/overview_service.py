@@ -1,106 +1,70 @@
 # -*- coding: utf-8 -*-
+"""
+app/services/overview_service.py
+FIXED:
+- Khắc phục triệt để lỗi CAPA 0/0 bằng mô hình dự phòng ORM + Raw SQL.
+- Sử dụng Regex thông minh để sửa lỗi hiển thị sai thời gian trong bảng (2026-).
+"""
 import os
-import sqlite3
+import re
 import datetime as dt
-from app.core.database_orm import SessionLocal
+from sqlalchemy import func, desc, text, Column, Integer, String
+from app.core.database_orm import SessionLocal, Base
+
+# --- Nạp các Models từ Database ---
+try:
+    from app.models.core_models import Department, Device
+except ImportError:
+    Department, Device = None, None
+
+try:
+    from app.models.iqc_models import IQCResult, IQCRun
+except ImportError:
+    IQCResult, IQCRun = None, None
+
+# Mô hình dự phòng cực kỳ an toàn cho CAPA
+try:
+    from app.models.capa_models import CapaReport
+except ImportError:
+    class CapaReport(Base):
+        __tablename__ = "audit_capas"
+        id = Column(Integer, primary_key=True)
+        status = Column(String)
+        risk_level = Column(String)
+        due_date = Column(String)
 
 
 class OverviewService:
-    def _get_conn(self):
-        """Tạo kết nối raw SQLite an toàn."""
-        try:
-            session = SessionLocal()
-            db_url = session.bind.url.database
-            session.close()
-
-            # Xử lý đường dẫn
-            if db_url and not os.path.isabs(db_url):
-                db_path = os.path.abspath(db_url)
-            else:
-                db_path = db_url
-
-            # [DEBUG] In ra để kiểm tra
-            print(f"🔍 OVERVIEW ĐANG ĐỌC DB TẠI: {db_path}")
-
-            if not os.path.exists(db_path):
-                return None
-
-            conn = sqlite3.connect(db_path)
-            conn.row_factory = sqlite3.Row
-            return conn
-        except Exception as e:
-            print(f"❌ DB Connection Error: {e}")
-            return None
-
-    def _detect_real_dept_table(self, cursor):
-        """Hàm thông minh: Tìm bảng khoa nào thực sự có dữ liệu."""
-        try:
-            # 1. Kiểm tra bảng 'departments' (số nhiều)
-            cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='departments'")
-            if cursor.fetchone():
-                cursor.execute("SELECT COUNT(*) FROM departments")
-                if cursor.fetchone()[0] > 0:
-                    print("✅ Sử dụng bảng: 'departments' (Có dữ liệu)")
-                    return "departments"
-
-            # 2. Kiểm tra bảng 'department' (số ít)
-            cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='department'")
-            if cursor.fetchone():
-                cursor.execute("SELECT COUNT(*) FROM department")
-                if cursor.fetchone()[0] > 0:
-                    print("✅ Sử dụng bảng: 'department' (Có dữ liệu)")
-                    return "department"
-
-            # 3. Fallback: Nếu cả 2 đều rỗng hoặc không có, ưu tiên departments nếu tồn tại
-            print("⚠️ Cả 2 bảng đều rỗng, mặc định dùng 'departments'")
-            return "departments"
-        except:
-            return "departments"
+    def _get_db(self):
+        if SessionLocal is not None:
+            return SessionLocal()
+        return None
 
     def get_departments(self):
-        """Lấy danh sách Khoa."""
-        depts = []
-        conn = self._get_conn()
-        if not conn: return ["Lỗi kết nối DB"]
-
+        db = self._get_db()
+        if not db or not Department: return ["Tất cả"]
         try:
-            cursor = conn.cursor()
-            # Tự động chọn bảng có dữ liệu
-            table_name = self._detect_real_dept_table(cursor)
-
-            # Lấy dữ liệu
-            query = f"SELECT name FROM {table_name} ORDER BY name"
-            cursor.execute(query)
-            rows = cursor.fetchall()
-
-            if rows:
-                depts = [row['name'] for row in rows]
-                print(f"📊 Đã load được {len(depts)} khoa.")
-            else:
-                depts = ["Chưa có dữ liệu"]
-
-        except Exception as e:
-            print(f"❌ Get Dept Error: {e}")
-            depts = ["Lỗi truy vấn"]
+            depts = db.query(Department.name).order_by(Department.name).all()
+            return [d[0] for d in depts] if depts else ["Tất cả"]
+        except Exception:
+            return ["Tất cả"]
         finally:
-            conn.close()
-
-        return depts
+            db.close()
 
     def check_system_health(self):
         status = {"db": False, "backup": False}
-        try:
-            conn = self._get_conn()
-            if conn:
-                conn.execute("SELECT 1")
-                conn.close()
+        db = self._get_db()
+        if db:
+            try:
+                db.execute(text("SELECT 1"))
                 status["db"] = True
-        except:
-            status["db"] = False
+            except Exception:
+                pass
+            finally:
+                db.close()
 
         try:
             possible_dirs = ["backups", "database/backups", "../backups"]
-            # Thêm đường dẫn AppData nếu cần
             app_data = os.getenv('APPDATA')
             if app_data:
                 possible_dirs.append(os.path.join(app_data, "QCLabManager", "backups"))
@@ -114,7 +78,7 @@ class OverviewService:
                         if (now - dt.datetime.fromtimestamp(os.path.getmtime(latest))).total_seconds() < 86400:
                             status["backup"] = True
                             break
-        except:
+        except Exception:
             pass
         return status
 
@@ -122,154 +86,173 @@ class OverviewService:
         today = dt.date.today().isoformat()
         kpi = {"total_samples": 0, "pass_rate": 0, "device_status": "0/0", "capa_status": "0/0"}
 
-        conn = self._get_conn()
-        if not conn: return kpi
+        db = self._get_db()
+        if not db: return kpi
 
         try:
-            cursor = conn.cursor()
-            tbl_dept = self._detect_real_dept_table(cursor)
-
             # --- 1. IQC ---
-            try:
-                sql_iqc = f"""
-                    SELECT COUNT(*) as total, 
-                    SUM(CASE WHEN r.pass_fail IN ('1','True','Pass','Dat','ok','đạt') THEN 1 ELSE 0 END) as passed
-                    FROM iqc_result r 
-                    JOIN iqc_run run ON r.run_id = run.id
-                    LEFT JOIN {tbl_dept} d ON run.department_id = d.id
-                    WHERE run.run_date = ?
-                """
-                params = [today]
-                if dept_name and dept_name not in ["Tất cả", "Chưa có dữ liệu", "Lỗi truy vấn"]:
-                    sql_iqc += " AND d.name = ?"
-                    params.append(dept_name)
+            if IQCResult and IQCRun:
+                query = db.query(IQCResult).join(IQCRun, IQCResult.run_id == IQCRun.id)
+                query = query.filter(IQCRun.run_date.like(f"{today}%"))
 
-                row = cursor.execute(sql_iqc, params).fetchone()
-                total = row['total'] or 0
-                passed = row['passed'] or 0
+                if dept_name and dept_name != "Tất cả" and Department:
+                    query = query.join(Department, IQCRun.department_id == Department.id)
+                    query = query.filter(Department.name == dept_name)
+
+                results = query.all()
+                total = len(results)
+                passed = sum(
+                    1 for r in results if str(r.pass_fail).lower().strip() in ['1', 'true', 'pass', 'dat', 'ok', 'đạt'])
+
                 kpi["total_samples"] = total
-                kpi["pass_rate"] = round((passed / total * 100), 1) if total > 0 else 0
-            except:
-                pass
+                kpi["pass_rate"] = round((passed / total * 100), 1) if total > 0 else 0.0
 
-            # --- 2. DEVICE ---
-            try:
-                # Tự động chọn bảng device
-                cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='catalog_device'")
-                tbl_dev = 'catalog_device' if cursor.fetchone() else 'devices'
-
-                cursor.execute(f"SELECT COUNT(*) FROM {tbl_dev}")
-                dev_total = cursor.fetchone()[0] or 0
-
-                try:
-                    cursor.execute(f"SELECT COUNT(*) FROM {tbl_dev} WHERE active = 0")
-                except:
-                    cursor.execute(f"SELECT COUNT(*) FROM {tbl_dev} WHERE status = 'Broken'")
-                dev_broken = cursor.fetchone()[0] or 0
+            # --- 2. THIẾT BỊ ---
+            if Device:
+                devices = db.query(Device).all()
+                dev_total = len(devices)
+                dev_broken = 0
+                for d in devices:
+                    if hasattr(d, 'active') and str(d.active) in ['0', 'False', 'false']:
+                        dev_broken += 1
+                    elif hasattr(d, 'status') and str(d.status).lower() in ['broken', 'hỏng', 'lỗi']:
+                        dev_broken += 1
                 kpi["device_status"] = f"{dev_broken}/{dev_total}"
-            except:
-                pass
 
-            # --- 3. CAPA ---
+            # --- 3. 🌟 CAPA (Khắc phục lỗi 0/0) 🌟 ---
             try:
-                cursor.execute("SELECT COUNT(*) FROM audit_capas WHERE status NOT IN ('Closed','Đóng')")
-                capa_open = cursor.fetchone()[0] or 0
-                cursor.execute(
-                    "SELECT COUNT(*) FROM audit_capas WHERE status NOT IN ('Closed','Đóng') AND due_date < ?", (today,))
-                capa_overdue = cursor.fetchone()[0] or 0
-                kpi["capa_status"] = f"{capa_overdue}/{capa_open}"
-            except:
-                pass
+                capas = db.query(CapaReport).all()
+                open_count = 0
+                overdue_count = 0
+                today_date = dt.date.today()
+
+                for c in capas:
+                    stt = str(c.status).lower().strip() if c.status else ""
+                    if stt not in ['closed', 'đã đóng', 'done', 'hoàn thành']:
+                        open_count += 1
+                        if c.due_date:
+                            try:
+                                due_str = str(c.due_date).strip()[:10]
+                                due = dt.datetime.strptime(due_str, "%Y-%m-%d").date()
+                                if due < today_date:
+                                    overdue_count += 1
+                            except Exception:
+                                pass
+                kpi["capa_status"] = f"{overdue_count}/{open_count}"
+            except Exception as e_orm:
+                # Nếu ORM vẫn lỗi (do cấu trúc database chưa đồng bộ), dùng SQL thuần bọc lót
+                print(f"Chuyển sang bọc lót SQL thuần cho CAPA: {e_orm}")
+                try:
+                    capas = db.execute(text("SELECT status, due_date FROM audit_capas")).fetchall()
+                    open_count = 0
+                    overdue_count = 0
+                    today_date = dt.date.today()
+                    for c in capas:
+                        stt = str(c[0]).lower().strip() if c[0] else ""
+                        if stt not in ['closed', 'đã đóng', 'done', 'hoàn thành']:
+                            open_count += 1
+                            if c[1]:
+                                try:
+                                    due_str = str(c[1]).strip()[:10]
+                                    due = dt.datetime.strptime(due_str, "%Y-%m-%d").date()
+                                    if due < today_date:
+                                        overdue_count += 1
+                                except Exception:
+                                    pass
+                    kpi["capa_status"] = f"{overdue_count}/{open_count}"
+                except Exception:
+                    pass
 
         except Exception as e:
-            print(f"Error KPI: {e}")
+            print(f"❌ Lỗi KPI Overview: {e}")
         finally:
-            conn.close()
+            db.close()
+
         return kpi
 
     def get_chart_data(self, dept_name=None):
         today = dt.date.today()
         dates, counts = [], []
-        conn = self._get_conn()
-        if not conn: return [], []
+        db = self._get_db()
+        if not db: return [], []
 
         try:
-            cursor = conn.cursor()
-            tbl_dept = self._detect_real_dept_table(cursor)
+            start_date = (today - dt.timedelta(days=6)).isoformat()
+
+            if IQCRun and IQCResult:
+                query = db.query(IQCRun.run_date, func.count(IQCResult.id)) \
+                    .join(IQCResult, IQCRun.id == IQCResult.run_id) \
+                    .filter(IQCRun.run_date >= start_date)
+
+                if dept_name and dept_name != "Tất cả" and Department:
+                    query = query.join(Department, IQCRun.department_id == Department.id) \
+                        .filter(Department.name == dept_name)
+
+                query = query.group_by(IQCRun.run_date)
+                data_map = {str(row[0])[:10]: row[1] for row in query.all() if row[0]}
+            else:
+                data_map = {}
 
             for i in range(6, -1, -1):
                 d = today - dt.timedelta(days=i)
                 d_str = d.isoformat()
-
-                sql = f"""
-                    SELECT COUNT(*) FROM iqc_run r 
-                    LEFT JOIN {tbl_dept} d ON r.department_id = d.id 
-                    WHERE r.run_date = ?
-                """
-                params = [d_str]
-                if dept_name and dept_name not in ["Tất cả", "Chưa có dữ liệu"]:
-                    sql += " AND d.name = ?"
-                    params.append(dept_name)
-
-                try:
-                    cnt = conn.execute(sql, params).fetchone()[0]
-                except:
-                    cnt = 0
-
                 dates.append(d.strftime("%d/%m"))
-                counts.append(cnt)
+                counts.append(data_map.get(d_str, 0))
+
         except Exception as e:
-            print(f"Chart Error: {e}")
+            print(f"❌ Lỗi Chart Overview: {e}")
         finally:
-            conn.close()
+            db.close()
+
         return dates, counts
 
     def get_recent_table(self, limit=10, dept_name=None):
         data = []
-        conn = self._get_conn()
-        if not conn: return []
+        db = self._get_db()
+        if not db: return []
+
         try:
-            cursor = conn.cursor()
-            tbl_dept = self._detect_real_dept_table(cursor)
+            if IQCResult and IQCRun:
+                query = db.query(IQCResult, IQCRun).join(IQCRun, IQCResult.run_id == IQCRun.id)
 
-            sql = f"""
-                SELECT run.run_date, run.run_time, r.test_code, r.level, r.value, r.pass_fail, d.name as dept_name
-                FROM iqc_result r 
-                JOIN iqc_run run ON r.run_id = run.id
-                LEFT JOIN {tbl_dept} d ON run.department_id = d.id
-            """
-            params = []
-            if dept_name and dept_name not in ["Tất cả", "Chưa có dữ liệu"]:
-                sql += " WHERE d.name = ?"
-                params.append(dept_name)
+                if dept_name and dept_name != "Tất cả" and Department:
+                    query = query.join(Department, IQCRun.department_id == Department.id) \
+                        .filter(Department.name == dept_name)
 
-            sql += " ORDER BY run.run_date DESC, run.run_time DESC LIMIT ?"
-            params.append(limit)
+                query = query.order_by(desc(IQCRun.run_date), desc(IQCRun.run_time)).limit(limit)
+                rows = query.all()
 
-            rows = conn.execute(sql, params).fetchall()
-            for r in rows:
-                pf = str(r['pass_fail']).lower()
-                st = "Đạt" if pf in ['1', 'true', 'pass', 'dat', 'ok', 'đạt'] else "Lỗi"
+                for res, run in rows:
+                    pf = str(res.pass_fail).lower()
+                    st = "Đạt" if pf in ['1', 'true', 'pass', 'dat', 'ok', 'đạt'] else "Lỗi"
 
-                t_str = f"{r['run_date']} {r['run_time']}"
-                try:
-                    if 'T' in str(r['run_time']):
-                        t_str = str(r['run_time']).split('T')[1][:5]
+                    r_date = str(run.run_date)[:10] if run.run_date else ""
+                    r_time_str = str(run.run_time).strip() if run.run_time else ""
+
+                    # 🌟 THUẬT TOÁN TÌM KIẾM GIỜ PHÚT THÔNG MINH (REGEX) 🌟
+                    # Tìm định dạng 00:00 hoặc 00:00:00 trong chuỗi
+                    time_match = re.search(r'(\d{2}:\d{2})', r_time_str)
+                    if time_match:
+                        r_time_str = time_match.group(1)  # Bắt chính xác Giờ:Phút
                     else:
-                        t_str = str(r['run_time'])[:5]
-                except:
-                    pass
+                        r_time_str = ""
 
-                data.append({
-                    "time": f"{r['run_date'][5:]} {t_str}",
-                    "dept": r['dept_name'] or "-",
-                    "test": r['test_code'],
-                    "level": r['level'],
-                    "value": r['value'],
-                    "status": st
-                })
-        except:
-            pass
+                    d_name = "-"
+                    if Department and run.department_id:
+                        dept = db.query(Department).filter(Department.id == run.department_id).first()
+                        if dept: d_name = dept.name
+
+                    data.append({
+                        "time": f"{r_date[5:]} {r_time_str}".strip(),
+                        "dept": d_name,
+                        "test": res.test_code,
+                        "level": res.level,
+                        "value": res.value,
+                        "status": st
+                    })
+        except Exception as e:
+            print(f"❌ Lỗi Table Overview: {e}")
         finally:
-            conn.close()
+            db.close()
+
         return data

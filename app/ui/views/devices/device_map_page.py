@@ -2,7 +2,7 @@
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QTableWidgetItem, QHeaderView
 from qfluentwidgets import (CardWidget, ComboBox, LineEdit, PrimaryPushButton,
                             TableWidget, InfoBar, SubtitleLabel, CaptionLabel, FluentIcon as FIF)
-
+from app.services.device_service import DeviceService
 
 class DeviceMapPage(QWidget):
     def __init__(self, parent=None):

@@ -1,15 +1,12 @@
 # -*- coding: utf-8 -*-
 """
 app/features/iqc/iqc_predictive_tab.py
-(FLUENT DESIGN VERSION - AI TREND PREDICTION UPGRADE - FIXED IMPORTS)
-Tab phân tích dự đoán AI cho QC (Predictive AI) với các tính năng nâng cao:
-- Time to Failure: Dự báo ngày vi phạm 2SD/3SD.
-- Failure Forecast: Dự báo điểm rơi Z-score.
-- Future Simulation: Vẽ vùng dự đoán trên biểu đồ.
-- Drift Warning: Cảnh báo trôi dạt sớm.
+(FLUENT DESIGN VERSION - AI TREND PREDICTION - SMART FIX)
+Tích hợp: Bộ lọc Tên Thông Minh, Alias Scanning, và Tối ưu hóa Dữ liệu Huấn luyện AI.
 """
 from __future__ import annotations
 from typing import Optional, List, Dict
+import datetime as dt
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -17,23 +14,16 @@ from PySide6.QtWidgets import (
     QPushButton, QMessageBox, QLabel, QSpinBox, QFrame, QGridLayout, QScrollArea, QCheckBox
 )
 
-# Services
 from app.services.department_service import DepartmentService
 from app.services.catalog_service import CatalogService
-from app.services.predictive_service import PredictiveService
+from app.services.iqc_service import IQCService
 
-# Helper functions
-from app.utils.qt_compat import (
-    fill_combo_from_list
-)
-# [FIX] Thêm dòng import còn thiếu
+from app.utils.qt_compat import fill_combo_from_list
 from app.utils.validators import to_float_safe as _to_float
 
-# Matplotlib & Scipy
 try:
     from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
     from matplotlib.figure import Figure
-    import matplotlib.pyplot as plt
     import numpy as np
     from scipy import stats
 
@@ -46,49 +36,15 @@ except ImportError:
 
 # --- FLUENT DESIGN STYLESHEET (Mini) ---
 FLUENT_QSS = """
-    QWidget {
-        font-family: 'Segoe UI Variable', 'Segoe UI', sans-serif;
-        font-size: 14px;
-        color: #1A1A1A;
-        background-color: #F3F3F3;
-    }
-    QFrame.Card {
-        background-color: #FFFFFF;
-        border: 1px solid #E5E5E5;
-        border-radius: 8px;
-    }
-    QLabel.SectionTitle {
-        font-size: 16px;
-        font-weight: 600;
-        color: #0067C0;
-    }
-    QComboBox, QSpinBox, QDoubleSpinBox {
-        background-color: #FFFFFF;
-        border: 1px solid #D1D1D1;
-        border-radius: 4px;
-        padding: 5px 8px;
-        min-height: 24px;
-    }
-    QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
-        border: 2px solid #0067C0;
-        border-bottom: 2px solid #0067C0;
-    }
-    QPushButton {
-        background-color: #FFFFFF;
-        border: 1px solid #D1D1D1;
-        border-radius: 4px;
-        padding: 6px 16px;
-        font-weight: 500;
-    }
+    QWidget { font-family: 'Segoe UI Variable', 'Segoe UI', sans-serif; font-size: 14px; color: #1A1A1A; background-color: #F3F3F3; }
+    QFrame.Card { background-color: #FFFFFF; border: 1px solid #E5E5E5; border-radius: 8px; }
+    QLabel.SectionTitle { font-size: 16px; font-weight: 600; color: #0067C0; }
+    QComboBox, QSpinBox, QDoubleSpinBox { background-color: #FFFFFF; border: 1px solid #D1D1D1; border-radius: 4px; padding: 5px 8px; min-height: 24px; }
+    QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus { border: 2px solid #0067C0; border-bottom: 2px solid #0067C0; }
+    QPushButton { background-color: #FFFFFF; border: 1px solid #D1D1D1; border-radius: 4px; padding: 6px 16px; font-weight: 500; }
     QPushButton:hover { background-color: #F6F6F6; }
-
-    QPushButton[class="primary"] {
-        background-color: #0067C0;
-        color: #FFFFFF;
-        border: 1px solid #005FB8;
-    }
+    QPushButton[class="primary"] { background-color: #0067C0; color: #FFFFFF; border: 1px solid #005FB8; }
     QPushButton[class="primary"]:hover { background-color: #1874D0; }
-
     QCheckBox { spacing: 8px; }
     QCheckBox::indicator { width: 18px; height: 18px; }
 """
@@ -101,12 +57,7 @@ class IQCPredictiveTab(QWidget):
 
         self.dept_service = DepartmentService()
         self.catalog_service = CatalogService()
-        # Nếu chưa có PredictiveService đầy đủ, ta sẽ dùng logic nội tại trong class này
-        # Lưu ý: Cần đảm bảo PredictiveService đã được khởi tạo đúng hoặc dùng IQCService thay thế nếu cần lấy data
-        self.predictive_service = PredictiveService()
-        # Để lấy dữ liệu lịch sử, ta có thể cần truy cập IQCService thông qua PredictiveService hoặc khởi tạo riêng
-        # self.iqc_service = IQCService()
-
+        self.iqc_service = IQCService()
         self._lots_cache: Dict[str, List[Dict[str, str]]] = {'L1': [], 'L2': [], 'L3': []}
 
         self._build_ui()
@@ -118,7 +69,6 @@ class IQCPredictiveTab(QWidget):
         root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(16)
 
-        # --- Card 1: Cấu hình (Config) ---
         config_card = QFrame()
         config_card.setProperty("class", "Card")
         lay_config = QVBoxLayout(config_card)
@@ -127,19 +77,15 @@ class IQCPredictiveTab(QWidget):
         lbl_config.setProperty("class", "SectionTitle")
         lay_config.addWidget(lbl_config)
 
-        # Grid Inputs
         grid = QGridLayout()
         grid.setVerticalSpacing(12)
         grid.setHorizontalSpacing(16)
 
-        # Row 1
         self.cb_dep = QComboBox()
         self.cb_test = QComboBox()
-        self.cb_test.setEditable(True)
         self.cb_level = QComboBox()
         self.cb_level.addItems(["L1", "L2", "L3"])
         self.cb_lot = QComboBox()
-        self.cb_lot.setEditable(True)
 
         grid.addWidget(QLabel("Phòng ban:"), 0, 0)
         grid.addWidget(self.cb_dep, 0, 1)
@@ -148,12 +94,11 @@ class IQCPredictiveTab(QWidget):
         grid.addWidget(QLabel("Level:"), 0, 4)
         grid.addWidget(self.cb_level, 0, 5)
 
-        # Row 2
         grid.addWidget(QLabel("Lot:"), 1, 0)
         grid.addWidget(self.cb_lot, 1, 1)
 
         self.sp_predict_steps = QSpinBox()
-        self.sp_predict_steps.setRange(1, 30)  # Tăng range lên để dự báo xa hơn
+        self.sp_predict_steps.setRange(1, 30)
         self.sp_predict_steps.setValue(7)
         self.sp_predict_steps.setSuffix(" ngày")
 
@@ -166,7 +111,6 @@ class IQCPredictiveTab(QWidget):
 
         lay_config.addLayout(grid)
 
-        # Run Button
         self.btn_run = QPushButton("⚡ Chạy Phân tích & Dự báo Trend")
         self.btn_run.setProperty("class", "primary")
         self.btn_run.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -175,11 +119,9 @@ class IQCPredictiveTab(QWidget):
 
         root.addWidget(config_card)
 
-        # --- Card 2: Kết quả & Action (Horizontal Split) ---
         h_split = QHBoxLayout()
         h_split.setSpacing(16)
 
-        # Result Box
         res_card = QFrame()
         res_card.setProperty("class", "Card")
         lay_res = QVBoxLayout(res_card)
@@ -206,9 +148,8 @@ class IQCPredictiveTab(QWidget):
         lay_res.addLayout(form_res)
         lay_res.addStretch(1)
 
-        h_split.addWidget(res_card, 1)  # Flex 1
+        h_split.addWidget(res_card, 1)
 
-        # Action Box
         act_card = QFrame()
         act_card.setProperty("class", "Card")
         lay_act = QVBoxLayout(act_card)
@@ -236,33 +177,28 @@ class IQCPredictiveTab(QWidget):
         scroll.setWidget(scroll_content)
 
         lay_act.addWidget(scroll)
-        h_split.addWidget(act_card, 2)  # Flex 2 (Wider)
+        h_split.addWidget(act_card, 2)
 
         root.addLayout(h_split, 1)
 
-        # --- Card 3: Chart ---
         if HAS_MPL:
             chart_card = QFrame()
             chart_card.setProperty("class", "Card")
             lay_chart = QVBoxLayout(chart_card)
-
-            # Use white background for figure to match card
             self.fig = Figure(figsize=(6, 4), tight_layout=True, facecolor='white')
             self.canvas = FigureCanvas(self.fig)
             lay_chart.addWidget(self.canvas)
-            root.addWidget(chart_card, 2)  # Flex 2
+            root.addWidget(chart_card, 2)
         else:
             self.canvas = None
             lbl_err = QLabel("Thiếu 'matplotlib' hoặc 'scipy' để vẽ biểu đồ và phân tích.")
             lbl_err.setAlignment(Qt.AlignmentFlag.AlignCenter)
             root.addWidget(lbl_err)
 
-        # --- Signals ---
         self.cb_dep.currentIndexChanged.connect(self._on_dep_changed)
         self.cb_level.currentIndexChanged.connect(self._reload_lot_list)
         self.btn_run.clicked.connect(self._on_run_predictive_model)
 
-    # --- LOGIC ---
     def _load_deps(self):
         try:
             deps_list = self.dept_service.list_departments(active_only=True)
@@ -279,35 +215,74 @@ class IQCPredictiveTab(QWidget):
             lot_names = [info['lot_no'] for info in self._lots_cache.get(level_selected, [])]
             lot_names.sort()
             current_lot = self.cb_lot.currentText()
+            self.cb_lot.blockSignals(True)
             self.cb_lot.clear()
             self.cb_lot.addItem("", None)
             self.cb_lot.addItems(lot_names)
             self.cb_lot.setCurrentText(current_lot)
+            self.cb_lot.blockSignals(False)
+
+            self._load_tests(dep_name, lot_names)
         except Exception as e:
-            print(f"[IQCPredictive] Lỗi nạp LOT: {e}")
             self.cb_lot.clear()
 
+    def _load_tests(self, dep_name, lot_names):
+        # 🌟 BỘ CHUYỂN ĐỔI THÔNG MINH CHO XÉT NGHIỆM 🌟
+        def get_display_name(code_str, name_str):
+            combined = f"{code_str} {name_str}".upper()
+            rescue_map = {
+                "ALT": ["ALT", "GPT"], "AST": ["AST", "GOT"], "GGT": ["GGT", "GAMA GLUTAMYL"],
+                "AU": ["ACID URIC", "URIC", "UA", "AU"], "ALB": ["ALBUMIN", "ALB"],
+                "CHO": ["CHOLESTEROL TOÀN PHẦN", "CHOLESTEROL", "CHO"], "CRE": ["CREATININ", "CREA", "CRE"],
+                "GLU": ["GLUCOSE", "GLU"], "HDL": ["HDL-C", "HDL"], "LDL": ["LDL-C", "LDL"],
+                "PRO": ["PROTEIN", "PRO"], "TRI": ["TRIGLYCERID", "TRI"],
+                "UREA": ["UREA", "URE", "URÊ", "URÊA"], "FE": ["SẮT", "FE", "IRON"], "CA": ["CALCI", "CANXI", "CA"]
+            }
+            for short_code, keywords in rescue_map.items():
+                if any(kw in combined for kw in keywords): return short_code
+            cands = [x.strip() for x in [code_str, name_str] if x and x.strip()]
+            if not cands: return "UNKNOWN"
+            return min(cands, key=len)
+
+        self.cb_test.blockSignals(True)
+        self.cb_test.clear()
+        found_tests = {}
+
+        lot_ids = []
+        for l in self._lots_cache.get(self.cb_level.currentText(), []):
+            lot_ids.append(l.get('id'))
+
+        for lid in lot_ids:
+            if not lid: continue
+            for d in self.catalog_service.get_details_by_lot(lid):
+                t_code, t_name = str(d.get('test_code') or "").strip(), str(d.get('test_name') or "").strip()
+                if not t_code and not t_name: continue
+                disp = get_display_name(t_code, t_name)
+                if disp not in found_tests: found_tests[disp] = set()
+                found_tests[disp].update([x.lower() for x in [t_code, t_name] if x])
+
+        for lot in lot_names:
+            try:
+                for r in self.iqc_service.get_history(lot_no=lot, limit=300):
+                    tc = str(r.get('test_code') or "").strip()
+                    if tc:
+                        disp = get_display_name(tc, "")
+                        if disp not in found_tests: found_tests[disp] = set()
+                        found_tests[disp].add(tc.lower())
+            except:
+                pass
+
+        self.cb_test.addItem("", None)
+        for disp in sorted(list(found_tests.keys())):
+            self.cb_test.addItem(disp, userData=list(found_tests[disp]))
+        self.cb_test.blockSignals(False)
+
     def _on_dep_changed(self):
-        dep_name = self.cb_dep.currentText()
-        try:
-            tests = self.catalog_service.list_tests_by_department(dep_name)
-            current_test = self.cb_test.currentText()
-            self.cb_test.clear()
-            self.cb_test.addItem("", None)
-            self.cb_test.addItems(tests)
-            self.cb_test.setCurrentText(current_test)
-        except Exception as e:
-            print(f"[IQCPredictive] Lỗi nạp test: {e}")
         self._reload_lot_list()
 
     def _calculate_time_to_failure(self, slope: float, intercept: float, current_x: int) -> str:
-        """Tính số ngày dự kiến chạm ngưỡng 2SD hoặc 3SD."""
         if slope == 0: return "Không xác định (Xu hướng phẳng)"
-
-        # Ngưỡng mục tiêu: +2SD, -2SD
         target_z = 2.0 if slope > 0 else -2.0
-
-        # y = mx + c => x = (y - c) / m
         days_needed = (target_z - intercept) / slope
         days_remaining = days_needed - current_x
 
@@ -320,11 +295,12 @@ class IQCPredictiveTab(QWidget):
 
     def _on_run_predictive_model(self):
         dep = self.cb_dep.currentText()
-        test = self.cb_test.currentText()
+        aliases = self.cb_test.currentData()
+        test_disp = self.cb_test.currentText()
         level = self.cb_level.currentText()
         lot = self.cb_lot.currentText()
 
-        if not (dep and test and level and lot):
+        if not (dep and aliases and level and lot):
             QMessageBox.warning(self, "Thiếu thông tin", "Vui lòng chọn đầy đủ Phòng ban, Test, Level và Lot.")
             return
 
@@ -333,140 +309,119 @@ class IQCPredictiveTab(QWidget):
             return
 
         try:
-            # 1. Lấy dữ liệu thô để tính Z-Score
-            # Lưu ý: Cần đảm bảo self.predictive_service có thuộc tính iqc_service hoặc dùng self.iqc_service nếu khởi tạo
-            # Ở đây giả định PredictiveService có access vào IQCService hoặc bạn có thể import IQCService và dùng trực tiếp
-            # Để an toàn, tôi sẽ dùng self.predictive_service.iqc_service nếu có, nếu không thì báo lỗi hoặc cần sửa lại __init__
+            # 🌟 TỐI ƯU HÓA: Chỉ lấy dữ liệu huấn luyện của 60 ngày gần nhất để tránh treo máy và mô hình chính xác hơn
+            t_to = dt.date.today().strftime("%Y-%m-%d")
+            t_from = (dt.date.today() - dt.timedelta(days=60)).strftime("%Y-%m-%d")
 
-            # Sửa lại phần này: Dùng trực tiếp IQCService nếu PredictiveService chưa expose
-            from app.services.iqc_service import IQCService
-            iqc_srv = IQCService()
+            # 🌟 LẤY DỮ LIỆU BẰNG ALIAS
+            history = []
+            seen_ids = set()
+            for alias in aliases:
+                res = self.iqc_service.get_history(dep, t_from, t_to, alias, lot, level, limit=200, active_only=True)
+                for r in res:
+                    if r['id'] not in seen_ids:
+                        seen_ids.add(r['id'])
+                        history.append(r)
 
-            raw_data = iqc_srv.get_history(dep, "2020-01-01", "2099-12-31", test, lot, level, limit=100,
-                                           active_only=False)
-            if not raw_data:
-                QMessageBox.information(self, "Thông báo", "Không có dữ liệu lịch sử.")
+            if not history:
+                QMessageBox.information(self, "Thông báo",
+                                        "Không có dữ liệu chạy máy trong 60 ngày qua để AI huấn luyện.")
                 return
 
-            # Lấy target để tính Z
-            target = self.catalog_service.get_target_by_lot(test, level, lot)
+            # Sắp xếp lại theo thời gian
+            history.sort(key=lambda x: (x.get('run_date', ''), x.get('run_time', '')))
+
+            target = None
+            for alias in aliases:
+                target = self.catalog_service.get_target_by_lot(alias, level, lot)
+                if target: break
+
+            if not target or not target.get('mean') or not target.get('sd'):
+                QMessageBox.warning(self, "Lỗi Target", "Chưa thiết lập Mean/SD trong Danh mục cho Lot này.")
+                return
+
             mean, sd = _to_float(target.get('mean')), _to_float(target.get('sd'))
 
-            if not mean or not sd:
-                QMessageBox.warning(self, "Lỗi Target", "Chưa thiết lập Mean/SD cho Lot này.")
-                return
-
             z_scores = []
-            for r in raw_data:
+            for r in history:
                 val = r.get('value_num')
                 if val is not None:
-                    # Xử lý dấu phẩy
                     if isinstance(val, str): val = float(val.replace(',', '.'))
-                    z = (val - mean) / sd
-                    z_scores.append(z)
+                    z_scores.append((val - mean) / sd)
 
-            # Xử lý lọc nhiễu
             if self.chk_remove_outliers.isChecked():
                 z_scores = [z for z in z_scores if abs(z) <= 3.0]
 
             if len(z_scores) < 5:
-                QMessageBox.warning(self, "Dữ liệu ít", "Cần tối thiểu 5 điểm dữ liệu để dự báo xu hướng.")
+                QMessageBox.warning(self, "Dữ liệu ít",
+                                    "AI cần tối thiểu 5 điểm dữ liệu hợp lệ để dự báo xu hướng. Hiện tại mới có " + str(
+                                        len(z_scores)) + " điểm.")
                 return
 
-        except Exception as e:
-            QMessageBox.critical(self, "Lỗi xử lý dữ liệu", str(e))
-            return
-
-        # 2. Phân tích Hồi quy Tuyến tính (Linear Regression)
-        try:
             X = np.arange(len(z_scores))
             Y = np.array(z_scores)
-
             slope, intercept, r_value, p_value, std_err = stats.linregress(X, Y)
 
-            # Dự báo điểm tiếp theo
             future_steps = self.sp_predict_steps.value()
             next_x = len(X) + future_steps
             next_z = slope * next_x + intercept
-
-            # Tính Time to Failure
             ttf_str = self._calculate_time_to_failure(slope, intercept, len(X))
 
-            # 3. Hiển thị kết quả
             self.lbl_slope.setText(f"{slope:.4f}")
             self.lbl_next_z.setText(f"{next_z:.2f}")
             self.lbl_time_to_fail.setText(ttf_str)
 
-            # Đánh giá trạng thái
-            status_text = "Ổn định"
-            color = "green"
-            recommendation = ""
+            status_text, color, recommendation = "Ổn định", "green", ""
 
-            if abs(slope) > 0.1:  # Độ dốc cao
-                status_text = "CẢNH BÁO: Xu hướng trôi dạt (Drift)"
-                color = "orange"
-                recommendation += "⚠️ Phát hiện xu hướng trôi dạt rõ rệt.\n"
-                recommendation += "👉 Kiểm tra lại hệ thống: Kim hút, nhiệt độ ủ, hoặc lô thuốc thử sắp hết hạn.\n"
+            if abs(slope) > 0.05:
+                status_text, color = "CẢNH BÁO: Xu hướng trôi dạt (Drift)", "orange"
+                recommendation += "⚠️ AI phát hiện xu hướng trôi dạt (Drift) đang hình thành.\n👉 Gợi ý: Kiểm tra lại kim hút mẫu, hệ thống rửa cuvet, hoặc thuốc thử sắp hết hạn.\n"
 
             if abs(next_z) > 2.0:
-                status_text = "NGUY HIỂM: Sắp vượt ngưỡng 2SD"
-                color = "red"
-                recommendation += f"🚨 Dự báo QC sẽ chạm ngưỡng {abs(next_z):.2f}SD trong {future_steps} ngày tới.\n"
-                recommendation += "👉 Hành động ngay: Hiệu chuẩn (Calibrate) lại máy hoặc thay mới QC/Thuốc thử.\n"
+                status_text, color = "NGUY HIỂM: Sắp vượt ngưỡng 2SD", "red"
+                recommendation += f"🚨 AI dự báo QC sẽ chạm ngưỡng {abs(next_z):.2f}SD trong {future_steps} ngày tới.\n👉 Hành động ngay: Yêu cầu thực hiện Hiệu chuẩn (Calibrate) lại máy lập tức.\n"
 
-            if not recommendation:
-                recommendation = "✅ Hệ thống hoạt động ổn định. Không phát hiện xu hướng bất thường."
+            if not recommendation: recommendation = "✅ Mô hình AI đánh giá hệ thống đang hoạt động rất ổn định. Không phát hiện rủi ro trôi dạt."
 
             self.lbl_status.setText(status_text)
             self.lbl_status.setStyleSheet(f"font-weight: bold; color: {color}; font-size: 14px;")
             self.lbl_recommendation.setText(recommendation)
 
-            # 4. Vẽ biểu đồ
-            self._plot_trend_forecast(X, Y, slope, intercept, future_steps)
+            self._plot_trend_forecast(X, Y, slope, intercept, future_steps, test_disp)
 
         except Exception as e:
-            QMessageBox.critical(self, "Lỗi tính toán", f"Lỗi khi chạy mô hình: {str(e)}")
+            QMessageBox.critical(self, "Lỗi tính toán", f"Lỗi khi chạy mô hình AI: {str(e)}")
 
-    def _plot_trend_forecast(self, X, Y, slope, intercept, future_steps):
+    def _plot_trend_forecast(self, X, Y, slope, intercept, future_steps, test_name):
         if not self.canvas: return
         self.fig.clear()
         ax = self.fig.add_subplot(111)
 
-        # Vẽ dữ liệu lịch sử
-        ax.plot(X, Y, 'o', label='Dữ liệu thực tế', color='#1976D2', alpha=0.6)
-
-        # Vẽ đường xu hướng (Trendline) cho quá khứ
+        ax.plot(X, Y, 'o', label='Lịch sử (60 ngày)', color='#1976D2', alpha=0.6)
         ax.plot(X, slope * X + intercept, 'b-', label='Xu hướng hiện tại', alpha=0.5)
 
-        # Vẽ vùng dự báo tương lai
         X_future = np.arange(X[-1], X[-1] + future_steps + 1)
         Y_future = slope * X_future + intercept
 
-        # Vẽ vùng tin cậy (Confidence Interval - Giả lập đơn giản bằng độ lệch chuẩn dư)
         residuals = Y - (slope * X + intercept)
-        std_resid = np.std(residuals)
-        # Vùng 95% tin cậy (~1.96 SD) mở rộng theo thời gian
-        # Công thức đơn giản hóa cho visual
+        std_resid = np.std(residuals) if len(residuals) > 0 else 0
         ci = 1.96 * std_resid * np.sqrt(1 + 1 / len(X) + (X_future - np.mean(X)) ** 2 / np.sum((X - np.mean(X)) ** 2))
 
         ax.plot(X_future, Y_future, 'r--', label='Dự báo tương lai', linewidth=2)
         ax.fill_between(X_future, Y_future - ci, Y_future + ci, color='red', alpha=0.1, label='Vùng tin cậy 95%')
 
-        # Các đường giới hạn SD
         ax.axhline(0, color='gray', linestyle='-', linewidth=0.5)
         ax.axhline(2, color='orange', linestyle='--', label='+2SD')
         ax.axhline(-2, color='orange', linestyle='--')
         ax.axhline(3, color='red', linestyle=':', label='+3SD')
         ax.axhline(-3, color='red', linestyle=':')
 
-        ax.set_title("Biểu đồ Dự báo Xu hướng QC (AI Trend Prediction)", fontsize=10, fontweight='bold')
-        ax.set_xlabel("Lần chạy (Run)")
-        ax.set_ylabel("Z-Score (SDI)")
-        ax.legend(loc='upper left', fontsize='small')
+        ax.set_title(f"Dự báo Xu hướng AI (Predictive Trend) - {test_name}", fontsize=10, fontweight='bold')
+        ax.set_xlabel("Lần chạy QC (Run Index)")
+        ax.set_ylabel("Chỉ số Z-Score (SDI)")
+        ax.legend(loc='lower left', fontsize='small')
         ax.grid(True, linestyle=':', alpha=0.5)
 
-        # Giới hạn trục Y để dễ nhìn
         y_max = max(3.5, np.max(np.abs(Y)) + 0.5)
         ax.set_ylim(-y_max, y_max)
-
         self.canvas.draw()

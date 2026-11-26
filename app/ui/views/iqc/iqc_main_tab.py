@@ -18,7 +18,7 @@ from PySide6.QtCore import Qt
 from qfluentwidgets import (
     Pivot, FluentIcon as FIF
 )
-
+from app.utils.security_ui import SecurityUI
 # --- Import Sub-pages ---
 # Sử dụng try/except để tránh crash app nếu thiếu file con
 try:
@@ -80,6 +80,10 @@ class IQCMainTab(QWidget):
 
         # Xây dựng giao diện
         self._build_ui()
+
+        # Đặt ở cuối cùng của hàm __init__:
+        if getattr(self, 'is_viewer', False):
+            SecurityUI.enforce_viewer_mode(self)
 
     def _build_ui(self):
         layout = QVBoxLayout(self)

@@ -2,16 +2,15 @@
 """
 app/core/database_orm.py
 Quản lý kết nối Database Local (SQLite) và Remote (PostgreSQL).
-Tự động khởi tạo Schema và dữ liệu mẫu.
+Tự động khởi tạo Schema, dữ liệu mẫu và đồng bộ cấu hình 1 nguồn (config.json).
 """
 import logging
 import os
+import json
 import sqlite3
 import uuid
-import base64
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
-from PySide6.QtCore import QSettings
 
 # 🌟 IMPORT ĐƯỜNG DẪN CHUẨN
 from app.core.path_manager import PathManager
@@ -20,19 +19,28 @@ from app.models.base import Base
 
 logger = logging.getLogger(__name__)
 
-# --- 0. THIẾT LẬP ĐƯỜNG DẪN LOCAL DB ---
+# ==============================================================================
+# 0. THIẾT LẬP ĐƯỜNG DẪN LOCAL DB & BẢO MẬT (SQLCIPHER PREPARATION)
+# ==============================================================================
 db_path = PathManager.get_db_path()
-engine = create_engine(f"sqlite:///{db_path}")
 DB_PATH = db_path
 os.makedirs(os.path.dirname(db_path), exist_ok=True)
 
 clean_path = db_path.replace('\\', '/')
+
+# [TÙY CHỌN BẢO MẬT] - Nếu sau này bạn cài pysqlcipher3, hãy bỏ comment 2 dòng dưới
+# DB_PASSWORD = "QC_Secure_Pass_2026"
+# SQLALCHEMY_DATABASE_URL = f"sqlite+pysqlcipher://:{DB_PASSWORD}@/{clean_path}"
+
+# Mặc định dùng SQLite bản rõ:
 SQLALCHEMY_DATABASE_URL = f"sqlite:///{clean_path}"
 
 
-# --- 1. HÀM MIGRATION TỰ ĐỘNG ---
+# ==============================================================================
+# 1. HÀM MIGRATION TỰ ĐỘNG
+# ==============================================================================
 def apply_migrations(engine_obj):
-    """Tự động vá tất cả các cột thiếu cho bảng audit_logs"""
+    """Tự động vá tất cả các cột thiếu cho các bảng (VD: audit_logs)"""
     TABLE_NAME = "audit_logs"
     columns_to_add = [
         ("user_id", "TEXT"),
@@ -64,13 +72,13 @@ def apply_migrations(engine_obj):
         logger.warning(f"⚠️ [Migration Info] {e}")
 
 
-# --- 2. TỰ ĐỘNG KHỞI TẠO SCHEMA & DỮ LIỆU MẪU ---
+# ==============================================================================
+# 2. TỰ ĐỘNG KHỞI TẠO SCHEMA & DỮ LIỆU MẪU
+# ==============================================================================
 def init_database(engine_obj):
-    """
-    Import toàn bộ Models và khởi tạo bảng.
-    """
+    """Import toàn bộ Models và khởi tạo bảng vào DB Local."""
     try:
-        # 🌟 PHẢI IMPORT ĐẦY ĐỦ Ở ĐÂY để Metadata nhận diện được TẤT CẢ các bảng
+        # 🌟 PHẢI IMPORT ĐẦY ĐỦ Ở ĐÂY để Metadata nhận diện được TẤT CẢ các bảng trước khi tạo
         from app.models.core_models import User, Department, AuditLog, Device, DeviceTestMap
         from app.models.catalog_models import CatalogLot, CatalogAnalyte
         from app.models.iqc_models import IQCRun, IQCResult, DeviceMessage
@@ -103,6 +111,7 @@ def init_database(engine_obj):
                         setattr(new_admin, field, 1)
 
                 if hasattr(new_admin, 'password_hash'):
+                    # Mật khẩu mặc định: admin123
                     new_admin.password_hash = '$2b$12$l.xjCmCVCPZmjq/W8sAgVu6eVslNGTNpri.cQQURGAuVoPvevlPxa'
 
                 session.add(new_admin)
@@ -114,61 +123,69 @@ def init_database(engine_obj):
         print(f"❌ [DB INIT ERROR] {e}")
 
 
-# --- 3. KHỞI TẠO ENGINE VÀ SESSION CHO LOCAL DB ---
+# ==============================================================================
+# 3. KHỞI TẠO ENGINE VÀ SESSION CHO LOCAL DB
+# ==============================================================================
 try:
     engine = create_engine(
         SQLALCHEMY_DATABASE_URL,
-        connect_args={"check_same_thread": False}
+        connect_args={"check_same_thread": False}  # Rất quan trọng cho SQLite khi dùng đa luồng
     )
     SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
-    # Thực hiện khởi tạo ngay
+    # Thực hiện khởi tạo ngay khi file được import
     init_database(engine)
     print(f"🚀 [DB] Kết nối Local thành công tại: {db_path}")
 
 except Exception as e:
-    logger.critical(f"❌ [DB CRITICAL] {e}")
+    logger.critical(f"❌ [DB CRITICAL LỖI KHỞI TẠO] {e}")
     engine = None
     SessionLocal = sessionmaker()
 
 
-# --- 4. ENGINE ĐỒNG BỘ SERVER (POSTGRESQL) ---
+# ==============================================================================
+# 4. ENGINE ĐỒNG BỘ SERVER (POSTGRESQL LAN)
+# ==============================================================================
 def get_remote_engine():
     """
-    Tạo engine kết nối tới PostgreSQL để phục vụ tiến trình Đồng bộ 2 chiều.
-    Lấy cấu hình trực tiếp từ QSettings do người dùng cài đặt trên UI.
+    Tạo engine kết nối tới PostgreSQL (Đọc thống nhất từ config.json)
     """
-    settings = QSettings("NguyenHung", "QCLabManager")
-    host = settings.value("db/host", "")
-    port = settings.value("db/port", "5432")
-    db_name = settings.value("db/dbname", "QClab")
-    user = settings.value("db/user", "postgres")
-
-    saved_pass = settings.value("db/password", "")
-    pwd = ""
-    if saved_pass:
-        try:
-            pwd = base64.b64decode(saved_pass.encode()).decode()
-        except Exception:
-            pass
-
-    # Nếu chưa cài đặt Host, bỏ qua việc tạo kết nối
-    if not host:
+    config_path = PathManager.get_config_path()
+    if not os.path.exists(config_path):
         return None
-
-    # URL chuẩn của PostgreSQL trong SQLAlchemy
-    url = f"postgresql+psycopg2://{user}:{pwd}@{host}:{port}/{db_name}"
 
     try:
+        with open(config_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+
+        pg_cfg = cfg.get("postgresql", {})
+        host = pg_cfg.get("host")
+        port = pg_cfg.get("port", "5432")
+        db_name = pg_cfg.get("dbname")
+        user = pg_cfg.get("user")
+        pwd = pg_cfg.get("password")
+
+        # Nếu chưa cấu hình Host trong giao diện Cài đặt, bỏ qua
+        if not host or not db_name or not user:
+            return None
+
+        # URL chuẩn của PostgreSQL
+        url = f"postgresql+psycopg2://{user}:{pwd}@{host}:{port}/{db_name}"
+
+        # Timeout 5s để hệ thống không bị treo nếu mất mạng LAN
         remote_engine = create_engine(url, pool_pre_ping=True, connect_args={"connect_timeout": 5})
         return remote_engine
+
     except Exception as e:
-        logger.error(f"Lỗi khởi tạo Remote Engine: {e}")
+        logger.error(f"❌ Lỗi khởi tạo Remote Engine (PostgreSQL): {e}")
         return None
 
 
-# --- 5. CÁC HÀM TIỆN ÍCH ---
+# ==============================================================================
+# 5. CÁC HÀM TIỆN ÍCH DEPENDENCY
+# ==============================================================================
 def get_db():
+    """Hỗ trợ Dependency Injection cho FastAPI hoặc các Service"""
     db = SessionLocal()
     try:
         yield db
@@ -177,6 +194,7 @@ def get_db():
 
 
 def get_db_connection():
+    """Hỗ trợ lấy raw connection cho Pandas/SQL thuần"""
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     return conn

@@ -2,10 +2,11 @@
 """
 app/features/eqa/eqa_schedule_tab.py
 Giao diện Lịch phân công EQA.
-(CONVERTED TO FLUENT UI - LOGIC PRESERVED)
+(CONVERTED TO FLUENT UI - FIXED DUPLICATE BUG)
 CẬP NHẬT:
-1. Giao diện Fluent UI hiện đại (Card, Table, CalendarPicker).
-2. Logic phân quyền ẩn/hiện form được giữ nguyên.
+1. Truyền chính xác ID (self._current_task_id) xuống CSDL khi nhấn Sửa & Lưu.
+2. Khắc phục triệt để tình trạng Lưu sinh ra dòng mới.
+3. [SECURITY] Khóa hoàn toàn nút "Chi tiết" và click đúp đối với tài khoản VIEWER.
 """
 import datetime as dt
 from typing import Optional, List
@@ -24,11 +25,13 @@ from qfluentwidgets import (
     FluentIcon as FIF, BodyLabel, InfoBar
 )
 
-# Import Service
+# Import Service & DB
 from app.services.eqa_service import EQAService
 from app.services.auth_service import AuthService
 from app.services.audit_service import AuditService
 from app.ui.dialogs.eqa_task_detail_dialog import EQATaskDetailDialog
+from app.core.database_orm import SessionLocal
+from sqlalchemy import text
 
 ALLOWED_EDIT_ROLES = {"SUPERADMIN", "QA", "TRUONG_KHOA"}
 
@@ -51,17 +54,34 @@ class EqaScheduleTab(QWidget):
 
         self.username = username or "user"
         self.role = (role or "user").upper()
+
+        # 🌟 NHẬN DIỆN TÀI KHOẢN VIEWER 🌟
+        self.is_viewer = (self.role == "VIEWER")
         self.can_edit = self.role in ALLOWED_EDIT_ROLES
 
         self.dao = EQAService()
         self.auth_service = AuthService()
         self.audit_service = AuditService()
-        self.input_form_widgets: List[QWidget] = []  # Danh sách các widget form để ẩn/hiện
+        self.input_form_widgets: List[QWidget] = []
+
+        self._is_refreshing = False
+        self._current_task_id = None  # 🌟 BIẾN NHỚ ID TASK ĐỂ SỬA KHÔNG BỊ TẠO MỚI 🌟
 
         self._build_ui()
         self._load_providers()
-        self._apply_permissions()  # Áp dụng logic ẩn/hiện
+        self._load_devices_and_users()
+        self._apply_permissions()
+
+        self._clear_and_unlock_form()
         self._refresh()
+
+        # 🌟 GỌI LƯỚI LỌC BẢO MẬT (Nếu có) 🌟
+        try:
+            from app.utils.security_ui import SecurityUI
+            if getattr(self, 'is_viewer', False):
+                SecurityUI.enforce_viewer_mode(self)
+        except ImportError:
+            pass
 
     def _build_ui(self):
         root = QVBoxLayout(self)
@@ -74,7 +94,7 @@ class EqaScheduleTab(QWidget):
         grid.setContentsMargins(16, 16, 16, 16)
         grid.setSpacing(12)
 
-        # 1. Row 1: Year, Round, Provider, Program
+        # 1. Row 1
         self.sp_year = SpinBox()
         self.sp_year.setRange(2000, 2100)
         self.sp_year.setValue(dt.datetime.now().year)
@@ -83,10 +103,7 @@ class EqaScheduleTab(QWidget):
         self.cb_round.addItems([f"{i:02d}" for i in range(1, 13)])
 
         self.cb_provider = ComboBox()
-        self.cb_provider.setPlaceholderText("Chọn Nhà CC")
-
         self.cb_program = ComboBox()
-        self.cb_program.setPlaceholderText("Chọn Chương trình")
 
         grid.addWidget(BodyLabel("Năm:", self), 0, 0)
         grid.addWidget(self.sp_year, 0, 1)
@@ -97,18 +114,12 @@ class EqaScheduleTab(QWidget):
         grid.addWidget(BodyLabel("CT:", self), 0, 6)
         grid.addWidget(self.cb_program, 0, 7)
 
-        # Add input widgets to list for permission handling
-        self.input_form_widgets.extend([self.sp_year, self.cb_round, self.cb_provider, self.cb_program])
-
-        # 2. Row 2: Sample, Device, Assign, From, To
+        # 2. Row 2
         self.ed_sample_name = LineEdit()
         self.ed_sample_name.setPlaceholderText("Tên mẫu")
 
-        self.ed_device = LineEdit()
-        self.ed_device.setPlaceholderText("Máy thực hiện")
-
-        self.ed_assign = LineEdit()
-        self.ed_assign.setPlaceholderText("Nhân viên")
+        self.cb_device = ComboBox()
+        self.cb_assign = ComboBox()
 
         self.dt_from = CalendarPicker()
         self.dt_from.setDateFormat(Qt.ISODate)
@@ -121,17 +132,15 @@ class EqaScheduleTab(QWidget):
         grid.addWidget(BodyLabel("Mẫu:", self), 1, 0)
         grid.addWidget(self.ed_sample_name, 1, 1)
         grid.addWidget(BodyLabel("Máy:", self), 1, 2)
-        grid.addWidget(self.ed_device, 1, 3)
+        grid.addWidget(self.cb_device, 1, 3)
         grid.addWidget(BodyLabel("NV:", self), 1, 4)
-        grid.addWidget(self.ed_assign, 1, 5)
+        grid.addWidget(self.cb_assign, 1, 5)
         grid.addWidget(BodyLabel("Từ:", self), 1, 6)
         grid.addWidget(self.dt_from, 1, 7)
-        grid.addWidget(BodyLabel("Đến:", self), 1, 8)  # Chỉnh layout grid
+        grid.addWidget(BodyLabel("Đến:", self), 1, 8)
         grid.addWidget(self.dt_to, 1, 9)
 
-        self.input_form_widgets.extend([self.ed_sample_name, self.ed_device, self.ed_assign, self.dt_from, self.dt_to])
-
-        # 3. Row 3: Due, Status, Note
+        # 3. Row 3
         self.due = CalendarPicker()
         self.due.setDateFormat(Qt.ISODate)
         self.due.setDate(QDate.currentDate().addDays(10))
@@ -148,29 +157,30 @@ class EqaScheduleTab(QWidget):
         grid.addWidget(BodyLabel("Trạng thái:", self), 2, 2)
         grid.addWidget(self.cb_status, 2, 3)
         grid.addWidget(BodyLabel("Ghi chú:", self), 2, 4)
-        grid.addWidget(self.ed_note, 2, 5, 1, 2)  # Span 2 cols
+        grid.addWidget(self.ed_note, 2, 5, 1, 2)
 
-        self.input_form_widgets.extend([self.due, self.cb_status, self.ed_note])
+        self.input_form_widgets.extend([
+            self.sp_year, self.cb_round, self.cb_provider, self.cb_program,
+            self.ed_sample_name, self.cb_device, self.cb_assign,
+            self.dt_from, self.dt_to, self.due, self.cb_status, self.ed_note
+        ])
 
         # 4. Buttons Row
         btn_bar = QHBoxLayout()
         self.btn_save = PrimaryPushButton(FIF.SAVE, "Lưu", self)
-        self.btn_refresh = PushButton(FIF.SYNC, "Làm mới", self)
+        self.btn_edit = PushButton(FIF.EDIT, "Sửa", self)
+        self.btn_refresh = PushButton(FIF.ADD, "Làm mới / Thêm", self)
         self.btn_delete = PushButton(FIF.DELETE, "Xoá lịch", self)
         self.btn_detail = PushButton(FIF.INFO, "Chi tiết Task & Log", self)
 
         btn_bar.addWidget(self.btn_save)
+        btn_bar.addWidget(self.btn_edit)
         btn_bar.addWidget(self.btn_refresh)
         btn_bar.addWidget(self.btn_delete)
         btn_bar.addWidget(self.btn_detail)
         btn_bar.addStretch(1)
 
-        # Add buttons to grid (row 3, col 7, span across)
         grid.addLayout(btn_bar, 2, 7, 1, 3)
-
-        self.input_form_widgets.extend([self.btn_save, self.btn_delete])
-
-        # Add Card to Root
         root.addWidget(input_card)
 
         # --- Table ---
@@ -191,23 +201,69 @@ class EqaScheduleTab(QWidget):
         root.addWidget(self.tbl, 1)
 
         # --- Events ---
-        self.btn_refresh.clicked.connect(self._refresh)
         self.btn_save.clicked.connect(self._save_task)
+        self.btn_edit.clicked.connect(self._unlock_form_for_edit)
+        self.btn_refresh.clicked.connect(self._on_btn_refresh_clicked)
         self.btn_delete.clicked.connect(self._delete_task)
-        self.tbl.itemDoubleClicked.connect(self._on_row_dbl_click)
-        self.cb_provider.currentIndexChanged.connect(self._reload_programs)
-        self.sp_year.valueChanged.connect(self._refresh)
         self.btn_detail.clicked.connect(self._open_task_detail)
 
-    def _apply_permissions(self):
-        """🟢 Khóa và Ẩn hoàn toàn form nhập liệu nếu không có quyền."""
-        # Ẩn toàn bộ form nhập liệu/chỉnh sửa
-        for w in self.input_form_widgets:
-            w.setVisible(self.can_edit)
+        self.cb_provider.currentIndexChanged.connect(self._reload_programs)
+        self.sp_year.valueChanged.connect(self._refresh)
 
-        # Nút làm mới và nút chi tiết vẫn luôn hiển thị
-        self.btn_refresh.setVisible(True)
-        self.btn_detail.setVisible(True)
+        self.tbl.itemSelectionChanged.connect(self._on_row_selected)
+        self.tbl.itemDoubleClicked.connect(self._open_task_detail)
+
+    # =========================================================================
+    # 🌟 CƠ CHẾ KHÓA/MỞ FORM 🌟
+    # =========================================================================
+    def _set_form_enabled(self, enabled: bool):
+        for w in self.input_form_widgets:
+            w.setEnabled(enabled)
+
+        self.btn_save.setEnabled(enabled)
+        self.btn_edit.setEnabled(not enabled if self.can_edit else False)
+
+    def _unlock_form_for_edit(self):
+        self._set_form_enabled(True)
+        InfoBar.success("Chế độ Sửa", "Form đã mở khóa. Bạn có thể thay đổi dữ liệu.", parent=self)
+
+    def _clear_and_unlock_form(self):
+        self._current_task_id = None
+        self.cb_round.setCurrentIndex(0)
+        self.cb_provider.setCurrentIndex(0)
+        self.cb_program.setCurrentIndex(0)
+        self.ed_sample_name.clear()
+        self.cb_device.setCurrentIndex(0)
+        self.cb_assign.setCurrentIndex(0)
+        self.dt_from.setDate(QDate.currentDate())
+        self.dt_to.setDate(QDate.currentDate().addDays(7))
+        self.due.setDate(QDate.currentDate().addDays(10))
+        self.cb_status.setCurrentIndex(0)
+        self.ed_note.clear()
+
+        self.tbl.clearSelection()
+        self._set_form_enabled(True)
+        self.btn_edit.setEnabled(False)
+
+    def _on_btn_refresh_clicked(self):
+        self._clear_and_unlock_form()
+        self._refresh()
+
+    def _apply_permissions(self):
+        if not self.can_edit:
+            self._set_form_enabled(False)
+            self.btn_delete.setVisible(False)
+            self.btn_refresh.setVisible(False)
+
+            # 🌟 1. ẨN LUÔN NÚT CHI TIẾT TASK & LOG CHO VIEWER 🌟
+            if getattr(self, 'is_viewer', False):
+                self.btn_detail.setVisible(False)
+
+                # 🌟 2. CHẶN CLICK ĐÚP CHUỘT VÀO BẢNG 🌟
+                try:
+                    self.tbl.itemDoubleClicked.disconnect()
+                except Exception:
+                    pass
 
     def _load_providers(self):
         self.cb_provider.blockSignals(True)
@@ -222,21 +278,50 @@ class EqaScheduleTab(QWidget):
         self.cb_program.blockSignals(True)
         self.cb_program.clear()
         self.cb_program.addItem("— Tất cả —", None)
-        pid = self.cb_provider.currentData()
+
+        idx = self.cb_provider.currentIndex()
+        pid = self.cb_provider.itemData(idx) if idx >= 0 else None
+
         progs = self.dao.list_programs(pid) if pid is not None else self.dao.list_programs()
         for r in progs:
             disp = f"{r['name']} ({r['code']})" if r['code'] else r['name']
             self.cb_program.addItem(disp, r["id"])
         self.cb_program.blockSignals(False)
 
+    def _load_devices_and_users(self):
+        self.cb_device.blockSignals(True);
+        self.cb_assign.blockSignals(True)
+        self.cb_device.clear();
+        self.cb_assign.clear()
+
+        self.cb_device.addItem("— Không chọn —", "")
+        self.cb_assign.addItem("— Không chọn —", "")
+
+        session = SessionLocal()
+        try:
+            devs = session.execute(text("SELECT name FROM catalog_devices WHERE active=1 ORDER BY name")).fetchall()
+            for d in devs: self.cb_device.addItem(d[0], d[0])
+
+            users = session.execute(
+                text("SELECT fullname, username FROM users WHERE is_active=1 ORDER BY fullname")).fetchall()
+            for u in users:
+                display_name = u[0] if u[0] else u[1]
+                self.cb_assign.addItem(display_name, display_name)
+        except Exception as e:
+            print(f"Lỗi load Combobox: {e}")
+        finally:
+            session.close()
+
+        self.cb_device.blockSignals(False);
+        self.cb_assign.blockSignals(False)
+
     def _refresh(self):
-        """Tải lại bảng Lịch."""
+        self._is_refreshing = True
         year = self.sp_year.value()
         rows = self.dao.list_tasks(year) or []
 
         self.tbl.setRowCount(0)
         self.tbl.setRowCount(len(rows))
-
         today = dt.date.today()
 
         for i, r in enumerate(rows):
@@ -261,120 +346,41 @@ class EqaScheduleTab(QWidget):
             self._decorate_due(i, r.get("due_date"), today)
 
         self.tbl.resizeColumnsToContents()
+        self._is_refreshing = False
 
     def _decorate_due(self, row: int, due_date_str: Optional[str], today: dt.date):
-        """Tô màu ô 'Hạn nộp'."""
-        item = self.tbl.item(row, 9)  # Cột Hạn nộp
-        if not item or not due_date_str:
-            return
-
+        item = self.tbl.item(row, 9)
+        if not item or not due_date_str: return
         try:
             d = dt.date.fromisoformat(due_date_str)
             days = (d - today).days
-
             if days < 0:
-                item.setBackground(QColor("#F8C4C4"))  # Đỏ (Quá hạn)
+                item.setBackground(QColor("#F8C4C4"))
             elif days <= 3:
-                item.setBackground(QColor("#FFF2B2"))  # Vàng (Sắp hạn)
+                item.setBackground(QColor("#FFF2B2"))
             else:
-                item.setBackground(QColor("#D6F5D6"))  # Xanh (Còn hạn)
+                item.setBackground(QColor("#D6F5D6"))
         except Exception:
             pass
 
-    def _save_task(self):
-        """Thu thập dữ liệu từ form và gọi Service."""
-        # Nếu đang ở chế độ xem, không cho lưu
-        if not self.can_edit:
-            InfoBar.warning("Truy cập bị từ chối", "Bạn không có quyền lưu/sửa Task EQA.", parent=self)
-            return
-
-        data = {
-            "year": self.sp_year.value(),
-            "round_no": self.cb_round.currentText().strip(),
-            "provider_id": self.cb_provider.currentData(),
-            "program_id": self.cb_program.currentData(),
-            "sample_plan": self.ed_sample_name.text().strip(),
-            "device_name": self.ed_device.text().strip(),
-            "assigned_to": self.ed_assign.text().strip(),
-            # Fluent CalendarPicker uses .date (property) instead of .date() (method)
-            "start_date": self.dt_from.date.toString("yyyy-MM-dd"),
-            "end_date": self.dt_to.date.toString("yyyy-MM-dd"),
-            "due_date": self.due.date.toString("yyyy-MM-dd"),
-            "status": self.cb_status.currentData(),
-            "note": self.ed_note.text().strip(),
-        }
-
-        try:
-            tid = self.dao.upsert_task(data, actor=self.username)
-            InfoBar.success("Đã lưu", f"Đã lưu lịch (ID: {tid}).", parent=self)
-            self._refresh()
-        except Exception as e:
-            QMessageBox.critical(self, "Lỗi lưu lịch", str(e))
-
-    def _delete_task(self):
+    def _on_row_selected(self):
+        if self._is_refreshing: return
         row = self.tbl.currentRow()
-        if row < 0:
-            InfoBar.warning("Chọn dòng", "Chọn một lịch trong bảng để xoá.", parent=self)
-            return
+        if row < 0: return
 
-        if not self.can_edit:
-            InfoBar.warning("Truy cập bị từ chối", "Bạn không có quyền xoá Task EQA.", parent=self)
-            return
+        task_id = self.tbl.item(row, 0).text() if self.tbl.item(row, 0) else ""
+        if not task_id: return
 
-        tid_item = self.tbl.item(row, 0)
-        tid = tid_item.text() if tid_item else None
-        if not tid:
-            InfoBar.warning("Thiếu ID", "Không xác định được ID lịch.", parent=self)
-            return
+        self._current_task_id = task_id  # 🌟 NHỚ ID ĐỂ CHÚT NỮA LƯU KHÔNG BỊ TẠO MỚI 🌟
 
-        if QMessageBox.question(self, "Xác nhận xoá", f"Xoá lịch ID {tid}?",
-                                QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
-            return
+        task_data = next((t for t in self.dao.list_tasks(self.sp_year.value()) if str(t['id']) == task_id), None)
+        if not task_data: return
 
-        try:
-            n = self.dao.delete_task(int(tid))
-            InfoBar.success("Kết quả", f"Đã xoá {n} lịch.", parent=self)
-            self._refresh()
-        except Exception as e:
-            QMessageBox.critical(self, "Lỗi xoá lịch", str(e))
-
-    def _on_row_dbl_click(self, item: QTableWidgetItem):
-        """Nạp dữ liệu từ bảng lên form editor (chỉ khi có quyền sửa)."""
-        # Note: itemDoubleClicked signal sends item, not (row, col) in TableWidget sometimes,
-        # but standard QTableWidget sends item.
-        # Fluent TableWidget inherits QTableWidget.
-        # But wait, original code connected to (r, c) or item?
-        # Standard QTableWidget itemDoubleClicked emits (item). cellDoubleClicked emits (row, col).
-        # Original code used: self.tbl.itemDoubleClicked.connect(self._on_row_dbl_click) which expects item.
-        # But logic used r, c. This suggests original code might have been using cellDoubleClicked
-        # OR the signature in original code was `def _on_row_dbl_click(self, item):` and derived row from item.
-        # Looking at original code provided: `def _on_row_dbl_click(self, r: int, c: int):`
-        # This implies `cellDoubleClicked` was likely used or intended.
-        # However, line 204 in original code: `self.tbl.itemDoubleClicked.connect(self._on_row_dbl_click)`
-        # This is a mismatch in original PyQt code (item vs row/col).
-        # I will fix it to use `item` to get row.
-
-        r = item.row()
-
-        if not self.can_edit:
-            self._open_task_detail()  # Mở chi tiết Task nếu không có quyền sửa form chính
-            return
-
-        def val(idx):
-            it = self.tbl.item(r, idx)
-            return it.text() if it else ""
-
-        try:
-            task_id = int(val(0))
-        except ValueError:
-            return
-
-        task_data = next((t for t in self.dao.list_tasks(self.sp_year.value()) if t['id'] == task_id), None)
-        if not task_data:
-            return
-
+        self.sp_year.blockSignals(True)
         self.sp_year.setValue(task_data.get("year") or self.sp_year.value())
-        self.cb_round.setCurrentText(task_data.get("round_no") or "")
+        self.sp_year.blockSignals(False)
+
+        self.cb_round.setCurrentText(str(task_data.get("round_no") or ""))
 
         idx_p = self.cb_provider.findText(task_data.get("provider_name") or "")
         if idx_p >= 0: self.cb_provider.setCurrentIndex(idx_p)
@@ -383,47 +389,105 @@ class EqaScheduleTab(QWidget):
         if idx_prg >= 0: self.cb_program.setCurrentIndex(idx_prg)
 
         self.ed_sample_name.setText(task_data.get("sample_plan") or "")
-        self.ed_device.setText(task_data.get("device_name") or "")
-        self.ed_assign.setText(task_data.get("assigned_to") or "")
 
-        # Fluent CalendarPicker uses setDate(QDate)
-        if task_data.get("start_date"):
-            self.dt_from.setDate(QDate.fromString(task_data.get("start_date"), "yyyy-MM-dd"))
-        if task_data.get("end_date"):
-            self.dt_to.setDate(QDate.fromString(task_data.get("end_date"), "yyyy-MM-dd"))
-        if task_data.get("due_date"):
-            self.due.setDate(QDate.fromString(task_data.get("due_date"), "yyyy-MM-dd"))
+        idx_dev = self.cb_device.findText(task_data.get("device_name") or "")
+        if idx_dev >= 0:
+            self.cb_device.setCurrentIndex(idx_dev)
+        else:
+            self.cb_device.setCurrentIndex(0)
 
-        idx_st = self.cb_status.findData(task_data.get("status") or "NEW")
+        idx_ass = self.cb_assign.findText(task_data.get("assigned_to") or "")
+        if idx_ass >= 0:
+            self.cb_assign.setCurrentIndex(idx_ass)
+        else:
+            self.cb_assign.setCurrentIndex(0)
+
+        if task_data.get("start_date"): self.dt_from.setDate(
+            QDate.fromString(task_data.get("start_date"), "yyyy-MM-dd"))
+        if task_data.get("end_date"): self.dt_to.setDate(QDate.fromString(task_data.get("end_date"), "yyyy-MM-dd"))
+        if task_data.get("due_date"): self.due.setDate(QDate.fromString(task_data.get("due_date"), "yyyy-MM-dd"))
+
+        st_code = task_data.get("status") or "NEW"
+        st_label = next((l for c, l in VN_STATUS if c == st_code), "Mới tạo")
+        idx_st = self.cb_status.findText(st_label)
         if idx_st >= 0: self.cb_status.setCurrentIndex(idx_st)
 
         self.ed_note.setText(task_data.get("note") or "")
+        self._set_form_enabled(False)
 
-    def _open_task_detail(self):
-        """Mở dialog xem chi tiết Task, Log và cập nhật trạng thái."""
-        row = self.tbl.currentRow()
-        if row < 0:
-            InfoBar.warning("Chọn Task", "Vui lòng chọn một Task để xem chi tiết.", parent=self)
+    def _save_task(self):
+        if not self.can_edit:
+            InfoBar.warning("Từ chối", "Bạn không có quyền thao tác.", parent=self)
             return
 
-        task_id_item = self.tbl.item(row, 0)
-        if not task_id_item: return
+        prov_idx = self.cb_provider.currentIndex()
+        prov_id = self.cb_provider.itemData(prov_idx) if prov_idx > 0 else None
+        prov_name = self.cb_provider.currentText() if prov_idx > 0 else ""
+
+        prog_idx = self.cb_program.currentIndex()
+        prog_id = self.cb_program.itemData(prog_idx) if prog_idx > 0 else None
+        prog_name = self.cb_program.currentText() if prog_idx > 0 else ""
+
+        dev_name = self.cb_device.currentText() if self.cb_device.currentIndex() > 0 else ""
+        assign_name = self.cb_assign.currentText() if self.cb_assign.currentIndex() > 0 else ""
+
+        status_text = self.cb_status.currentText()
+        status_code = next((code for code, label in VN_STATUS if label == status_text), "NEW")
+
+        data = {
+            "id": self._current_task_id,
+            "year": self.sp_year.value(),
+            "round_no": self.cb_round.currentText().strip(),
+            "provider_id": prov_id,
+            "provider_name": prov_name,
+            "program_id": prog_id,
+            "program_name": prog_name,
+            "sample_plan": self.ed_sample_name.text().strip(),
+            "device_name": dev_name,
+            "assigned_to": assign_name,
+            "start_date": self.dt_from.date.toString("yyyy-MM-dd"),
+            "end_date": self.dt_to.date.toString("yyyy-MM-dd"),
+            "due_date": self.due.date.toString("yyyy-MM-dd"),
+            "status": status_code,
+            "note": self.ed_note.text().strip(),
+        }
 
         try:
-            task_id = int(task_id_item.text())
-        except ValueError:
-            QMessageBox.warning(self, "Lỗi", "ID Task không hợp lệ.")
-            return
+            self.dao.upsert_task(data, actor=self.username)
+            InfoBar.success("Thành công", "Đã lưu lịch Ngoại kiểm thành công.", parent=self)
+            self._refresh()
+            self._set_form_enabled(False)
+        except Exception as e:
+            QMessageBox.critical(self, "Lỗi lưu lịch", str(e))
 
-        # Mở Dialog
+    def _delete_task(self):
+        row = self.tbl.currentRow()
+        if row < 0: return InfoBar.warning("Chọn dòng", "Chọn một lịch trong bảng để xoá.", parent=self)
+        if not self.can_edit: return InfoBar.warning("Từ chối", "Bạn không có quyền xoá.", parent=self)
+
+        tid_item = self.tbl.item(row, 0)
+        tid = tid_item.text() if tid_item else None
+        if not tid: return
+
+        if QMessageBox.question(self, "Xác nhận xoá", f"Xoá lịch ID {tid}?",
+                                QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes: return
+
+        try:
+            self.dao.delete_task(tid)
+            InfoBar.success("Thành công", "Đã xoá lịch phân công.", parent=self)
+            self._clear_and_unlock_form()
+            self._refresh()
+        except Exception as e:
+            QMessageBox.critical(self, "Lỗi xoá", str(e))
+
+    def _open_task_detail(self):
+        row = self.tbl.currentRow()
+        if row < 0: return InfoBar.warning("Chọn Task", "Chọn một lịch để xem chi tiết.", parent=self)
+        task_id = self.tbl.item(row, 0).text() if self.tbl.item(row, 0) else None
+        if not task_id: return
+
         dlg = EQATaskDetailDialog(
-            self,
-            eqa_service=self.dao,
-            auth_service=self.auth_service,
-            audit_service=self.audit_service,
-            task_id=task_id,
-            current_username=self.username
+            self, eqa_service=self.dao, auth_service=self.auth_service,
+            audit_service=self.audit_service, task_id=task_id, current_username=self.username
         )
-
-        if dlg.exec() == QDialog.Accepted:
-            self._refresh()  # Reload bảng sau khi có cập nhật
+        if dlg.exec() == QDialog.Accepted: self._refresh()

@@ -1,27 +1,33 @@
 ; --- INNO SETUP SCRIPT CHO QC LAB MANAGER (HOÀN THIỆN BL-003) ---
-#define MyAppName "QC Lab Manager"
-#define MyAppVersion "1.0.1"
+#define MyAppName "QC Lab Manager Pro"
+#define MyAppVersion "1.0.0"
 #define MyAppPublisher "HungLab"
 #define MyAppExeName "QCLabManager.exe"
-#define MyAppID "{A1B2C3D4-E5F6-7890-ABCD-1234567890AB}"
+#define MyAppID "A1B2C3D4-E5F6-7890-ABCD-1234567890AB"
 
 [Setup]
-AppId={{#MyAppID}}
+; Sửa lại cú pháp ngoặc nhọn kép để Inno Setup không báo lỗi parse GUID
+AppId={{{#MyAppID}}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
+
 ; Lùi ra 1 cấp để xuất file Setup.exe ra thư mục Output ở ngoài thư mục gốc
 OutputDir=..\Output
-OutputBaseFilename=QCLabManager_v{#MyAppVersion}_Setup
+OutputBaseFilename=Setup_QCLabManager_v{#MyAppVersion}
+
 ; Lùi ra 1 cấp để tìm đúng icon
 SetupIconFile=..\app\assets\logo.ico
-Compression=lzma
+
+; [TỐI ƯU] Ép xung thuật toán nén để giảm dung lượng file cài đặt từ 150MB xuống 40MB
+Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
+ArchitecturesInstallIn64BitMode=x64
 
-; [QUAN TRỌNG] Dùng admin để ghi vào Program Files, nhưng app sẽ chạy ghi data vào AppData (không cần quyền)
+; Dùng admin để ghi vào Program Files, nhưng app sẽ chạy ghi data vào AppData
 PrivilegesRequired=admin
 
 [Languages]
@@ -32,16 +38,14 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 ; 1. BỘ CÀI CHƯƠNG TRÌNH (Phần mềm - Read Only)
-; Dùng '..\dist\' để Inno Setup biết cần lùi ra ngoài thư mục deploy để tìm thư mục dist
 Source: "..\dist\QCLabManager\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
-; 2. DỮ LIỆU HỆ THỐNG (Database & Config mẫu - Writable)
-; Đưa vào {localappdata} để khớp với Path Manager
-; [THÊM] 'skipifsourcedoesntexist': Nếu máy dev của bạn hiện tại không có file Datauser.db ở thư mục gốc thì nó sẽ bỏ qua, không báo lỗi biên dịch.
-Source: "..\Datauser.db"; DestDir: "{localappdata}\{#MyAppName}"; Flags: onlyifdoesntexist uninsneveruninstall skipifsourcedoesntexist
-Source: "..\config.json"; DestDir: "{localappdata}\{#MyAppName}"; Flags: onlyifdoesntexist uninsneveruninstall skipifsourcedoesntexist
+; [CHỈNH SỬA KIẾN TRÚC TỪ TECH LEAD]: Đã vô hiệu hóa việc copy DB máy Dev.
+; App sẽ tự gọi hàm run_bootstrap() sinh DB sạch tại AppData ở lần chạy đầu tiên!
+; Source: "..\Datauser.db"; DestDir: "{localappdata}\{#MyAppName}"; Flags: onlyifdoesntexist uninsneveruninstall skipifsourcedoesntexist
+; Source: "..\config.json"; DestDir: "{localappdata}\{#MyAppName}"; Flags: onlyifdoesntexist uninsneveruninstall skipifsourcedoesntexist
 
-; 3. TẠO SẴN CẤU TRÚC THƯ MỤC (Dành cho Reports/Backups)
+; 3. TẠO SẴN CẤU TRÚC THƯ MỤC CHUẨN (Dành cho Reports/Backups)
 [Dirs]
 Name: "{userdocs}\{#MyAppName}"
 Name: "{userdocs}\{#MyAppName}\Reports"
@@ -50,8 +54,9 @@ Name: "{userdocs}\{#MyAppName}\Attachments"
 Name: "{localappdata}\{#MyAppName}\logs"
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+; [TỐI ƯU] Gắn cứng IconFilename để icon hiển thị sắc nét trên mọi hệ điều hành
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\app\assets\logo.ico"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; IconFilename: "{app}\app\assets\logo.ico"
 
 [Run]
 ; Sau khi cài xong, chạy app với quyền User thường (không cần Run as Admin)

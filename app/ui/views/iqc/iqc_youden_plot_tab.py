@@ -1,11 +1,8 @@
 # -*- coding: utf-8 -*-
 """
 app/features/iqc/iqc_youden_plot_tab.py
-(FLUENT DESIGN - EXPERT UPGRADE - VIETNAMESE VERSION)
-Tính năng:
-- Biểu đồ Youden (Twin Plot) cho 3 cặp (L1vL2, L1vL3, L2vL3).
-- Tự động phân loại lỗi (Hệ thống vs Ngẫu nhiên).
-- Trực quan hóa rủi ro (Khoảng cách từ tâm & Vùng SDI).
+(FLUENT DESIGN - EXPERT UPGRADE - FIX ALIAS & MATH)
+Tích hợp: Bộ lọc tên thông minh + Tính toán chuẩn Toán học Youden (Dùng Lab Mean/SD).
 """
 from __future__ import annotations
 from typing import Optional, List, Dict
@@ -17,23 +14,19 @@ from PySide6.QtWidgets import (
     QDateEdit, QPushButton, QLabel, QFrame, QGridLayout, QMessageBox
 )
 
-from app.utils.qt_compat import (
-    fill_combo_from_list, get_combo_id, add_combo_item
-)
+from app.utils.qt_compat import fill_combo_from_list, get_combo_id, add_combo_item
 
 # Services
 from app.services.department_service import DepartmentService
 from app.services.catalog_service import CatalogService
 from app.services.iqc_service import IQCService
-from app.utils.validators import to_float_safe as _to_float
 
 # Matplotlib
 try:
     from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
     from matplotlib.figure import Figure
     import numpy as np
-    import matplotlib.pyplot as plt
-    import matplotlib.patches as patches  # Cần thiết để vẽ hình tròn/hộp
+    import matplotlib.patches as patches
 
     HAS_MPL = True
 except ImportError:
@@ -44,46 +37,14 @@ except ImportError:
 
 # --- FLUENT DESIGN STYLESHEET ---
 FLUENT_QSS = """
-    QWidget {
-        font-family: 'Segoe UI Variable', 'Segoe UI', sans-serif;
-        font-size: 14px;
-        color: #1A1A1A;
-        background-color: #F3F3F3;
-    }
-    QFrame.Card {
-        background-color: #FFFFFF;
-        border: 1px solid #E5E5E5;
-        border-radius: 8px;
-    }
-    QLabel.SectionTitle {
-        font-size: 16px;
-        font-weight: 600;
-        color: #0067C0;
-    }
-    QComboBox, QDateEdit {
-        background-color: #FFFFFF;
-        border: 1px solid #D1D1D1;
-        border-radius: 4px;
-        padding: 5px 8px;
-        min-height: 24px;
-    }
-    QComboBox:focus, QDateEdit:focus {
-        border: 2px solid #0067C0;
-        border-bottom: 2px solid #0067C0;
-    }
-    QPushButton {
-        background-color: #FFFFFF;
-        border: 1px solid #D1D1D1;
-        border-radius: 4px;
-        padding: 6px 16px;
-        font-weight: 500;
-    }
+    QWidget { font-family: 'Segoe UI Variable', 'Segoe UI', sans-serif; font-size: 14px; color: #1A1A1A; background-color: #F3F3F3; }
+    QFrame.Card { background-color: #FFFFFF; border: 1px solid #E5E5E5; border-radius: 8px; }
+    QLabel.SectionTitle { font-size: 16px; font-weight: 600; color: #0067C0; }
+    QComboBox, QDateEdit { background-color: #FFFFFF; border: 1px solid #D1D1D1; border-radius: 4px; padding: 5px 8px; min-height: 24px; }
+    QComboBox:focus, QDateEdit:focus { border: 2px solid #0067C0; border-bottom: 2px solid #0067C0; }
+    QPushButton { background-color: #FFFFFF; border: 1px solid #D1D1D1; border-radius: 4px; padding: 6px 16px; font-weight: 500; }
     QPushButton:hover { background-color: #F6F6F6; }
-    QPushButton[class="primary"] {
-        background-color: #0067C0;
-        color: #FFFFFF;
-        border: 1px solid #005FB8;
-    }
+    QPushButton[class="primary"] { background-color: #0067C0; color: #FFFFFF; border: 1px solid #005FB8; }
     QPushButton[class="primary"]:hover { background-color: #1874D0; }
 """
 
@@ -98,17 +59,13 @@ class IQCYoudenPlotTab(QWidget):
         self.iqc_service = IQCService()
 
         self._lots_cache: Dict[str, List[Dict[str, str]]] = {'L1': [], 'L2': [], 'L3': []}
-        self._test_cache: List[str] = []
 
-        # Tạo Figure
         if HAS_MPL:
             self.fig_12 = Figure(figsize=(4, 4), tight_layout=True, facecolor='white')
             self.fig_13 = Figure(figsize=(4, 4), tight_layout=True, facecolor='white')
             self.fig_23 = Figure(figsize=(4, 4), tight_layout=True, facecolor='white')
         else:
-            self.fig_12 = None
-            self.fig_13 = None
-            self.fig_23 = None
+            self.fig_12 = self.fig_13 = self.fig_23 = None
 
         self._build_ui()
         self._load_deps()
@@ -119,7 +76,6 @@ class IQCYoudenPlotTab(QWidget):
         root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(16)
 
-        # --- Card 1: Bộ lọc (Filters) ---
         filter_card = QFrame()
         filter_card.setProperty("class", "Card")
         lay_filter = QVBoxLayout(filter_card)
@@ -132,7 +88,6 @@ class IQCYoudenPlotTab(QWidget):
         grid.setVerticalSpacing(12)
         grid.setHorizontalSpacing(16)
 
-        # Hàng 1
         self.cb_dep = QComboBox()
         self.dt_from = QDateEdit()
         self.dt_from.setCalendarPopup(True)
@@ -150,15 +105,10 @@ class IQCYoudenPlotTab(QWidget):
         grid.addWidget(QLabel("Đến ngày:"), 0, 4)
         grid.addWidget(self.dt_to, 0, 5)
 
-        # Hàng 2
         self.cb_test = QComboBox()
-        self.cb_test.setEditable(True)
         self.cb_lot_l1 = QComboBox()
-        self.cb_lot_l1.setEditable(True)
         self.cb_lot_l2 = QComboBox()
-        self.cb_lot_l2.setEditable(True)
         self.cb_lot_l3 = QComboBox()
-        self.cb_lot_l3.setEditable(True)
 
         grid.addWidget(QLabel("Mã xét nghiệm:"), 1, 0)
         grid.addWidget(self.cb_test, 1, 1)
@@ -167,7 +117,6 @@ class IQCYoudenPlotTab(QWidget):
         grid.addWidget(QLabel("Lô QC L2:"), 1, 4)
         grid.addWidget(self.cb_lot_l2, 1, 5)
 
-        # Hàng 3
         grid.addWidget(QLabel("Lô QC L3:"), 2, 2)
         grid.addWidget(self.cb_lot_l3, 2, 3)
 
@@ -180,7 +129,6 @@ class IQCYoudenPlotTab(QWidget):
         lay_filter.addLayout(grid)
         root.addWidget(filter_card)
 
-        # --- Card 2: Biểu đồ (Charts) ---
         plot_card = QFrame()
         plot_card.setProperty("class", "Card")
         plot_layout_main = QVBoxLayout(plot_card)
@@ -205,11 +153,9 @@ class IQCYoudenPlotTab(QWidget):
         plot_layout_main.addLayout(h_plots)
         root.addWidget(plot_card, 1)
 
-        # Signals
         self.cb_dep.currentIndexChanged.connect(self._on_dep_changed)
         self.b_analyze.clicked.connect(self._on_analyze)
 
-    # --- LOGIC ---
     def _load_deps(self):
         try:
             deps = self.dept_service.list_departments(active_only=True)
@@ -220,150 +166,168 @@ class IQCYoudenPlotTab(QWidget):
 
     def _on_dep_changed(self):
         dep_name = self.cb_dep.currentText()
-        try:
-            self._test_cache = self.catalog_service.list_tests_by_department(dep_name)
-            self.cb_test.clear()
-            self.cb_test.addItems([""] + self._test_cache)
-        except:
-            pass
 
+        # 1. LOAD LOT
+        for cb in [self.cb_lot_l1, self.cb_lot_l2, self.cb_lot_l3]: cb.clear()
         try:
             self._lots_cache = self.catalog_service.list_active_lots_by_level(dep_name)
             for cb, lvl in zip([self.cb_lot_l1, self.cb_lot_l2, self.cb_lot_l3], ['L1', 'L2', 'L3']):
-                cb.clear()
                 add_combo_item(cb, f"— Chọn Lô {lvl} —", None)
                 for l in self._lots_cache.get(lvl, []):
                     add_combo_item(cb, l["lot_no"], l["lot_no"])
         except:
             pass
 
-    def _get_data(self, dep, test, lot, level, frm, to) -> Dict[str, float]:
-        history = self.iqc_service.get_history(dep, frm, to, test, lot, level, limit=5000, active_only=True)
+        # 2. 🌟 BỘ CHUYỂN ĐỔI THÔNG MINH CHO XÉT NGHIỆM 🌟
+        def get_display_name(code_str, name_str):
+            combined = f"{code_str} {name_str}".upper()
+            rescue_map = {
+                "ALT": ["ALT", "GPT"], "AST": ["AST", "GOT"], "GGT": ["GGT", "GAMA GLUTAMYL"],
+                "AU": ["ACID URIC", "URIC", "UA", "AU"], "ALB": ["ALBUMIN", "ALB"],
+                "CHO": ["CHOLESTEROL TOÀN PHẦN", "CHOLESTEROL", "CHO"], "CRE": ["CREATININ", "CREA", "CRE"],
+                "GLU": ["GLUCOSE", "GLU"], "HDL": ["HDL-C", "HDL"], "LDL": ["LDL-C", "LDL"],
+                "PRO": ["PROTEIN", "PRO"], "TRI": ["TRIGLYCERID", "TRI"],
+                "UREA": ["UREA", "URE", "URÊ", "URÊA"], "FE": ["SẮT", "FE", "IRON"], "CA": ["CALCI", "CANXI", "CA"]
+            }
+            for short_code, keywords in rescue_map.items():
+                if any(kw in combined for kw in keywords): return short_code
+            cands = [x.strip() for x in [code_str, name_str] if x and x.strip()]
+            if not cands: return "UNKNOWN"
+            return min(cands, key=len)
+
+        self.cb_test.blockSignals(True)
+        self.cb_test.clear()
+        found_tests = {}
+        lot_ids = [l.get('id') for lvl in ['L1', 'L2', 'L3'] for l in self._lots_cache.get(lvl, [])]
+
+        for lid in lot_ids:
+            if not lid: continue
+            for d in self.catalog_service.get_details_by_lot(lid):
+                t_code, t_name = str(d.get('test_code') or "").strip(), str(d.get('test_name') or "").strip()
+                if not t_code and not t_name: continue
+                disp = get_display_name(t_code, t_name)
+                if disp not in found_tests: found_tests[disp] = set()
+                found_tests[disp].update([x.lower() for x in [t_code, t_name] if x])
+
+        # Vét máng lịch sử
+        lot_texts = []
+        for cb in [self.cb_lot_l1, self.cb_lot_l2, self.cb_lot_l3]:
+            for i in range(1, cb.count()): lot_texts.append(cb.itemText(i))
+
+        for lot in set(lot_texts):
+            try:
+                for r in self.iqc_service.get_history(lot_no=lot, limit=300):
+                    tc = str(r.get('test_code') or "").strip()
+                    if tc:
+                        disp = get_display_name(tc, "")
+                        if disp not in found_tests: found_tests[disp] = set()
+                        found_tests[disp].add(tc.lower())
+            except:
+                pass
+
+        for disp in sorted(list(found_tests.keys())):
+            self.cb_test.addItem(disp, userData=list(found_tests[disp]))
+        self.cb_test.blockSignals(False)
+
+    # 🌟 HÀM LẤY DỮ LIỆU ĐÃ ĐƯỢC NÂNG CẤP ĐỂ TÌM THEO ALIAS 🌟
+    def _get_data_by_alias(self, dep, aliases, lot, level, frm, to) -> Dict[str, float]:
         data_by_date = {}
+        if not aliases: return data_by_date
+
+        history = []
+        seen_ids = set()
+        for alias in aliases:
+            res = self.iqc_service.get_history(department=dep, run_date_from=frm, run_date_to=to, test_code=alias,
+                                               level=level, lot_no=lot, limit=5000, active_only=True)
+            for r in res:
+                if r['id'] not in seen_ids:
+                    seen_ids.add(r['id'])
+                    history.append(r)
+
         for r in history:
             val, date = r.get('value_num'), r.get('run_date')
             if val is not None and date:
-                data_by_date[date] = val
+                data_by_date[date] = float(val)
         return data_by_date
 
-    # --- ADVANCED PLOTTING LOGIC ---
-    def _plot_youden(self, fig, canvas, x_vals, y_vals, tgt_x, tgt_y, title):
-        """
-        Vẽ Youden Plot Nâng cao:
-        1. Tính Z-Score.
-        2. Vẽ vòng tròn 2SD, 3SD.
-        3. Phân loại lỗi Hệ thống (trong dải chéo) vs Ngẫu nhiên (ngoài dải).
-        4. Tô màu điểm dữ liệu theo mức rủi ro.
-        """
+    # --- ADVANCED PLOTTING LOGIC (ĐÃ FIX TOÁN HỌC) ---
+    def _plot_youden(self, fig, canvas, x_vals, y_vals, title):
         fig.clear()
         ax = fig.add_subplot(111)
 
-        # Lấy Target
-        mx = _to_float(tgt_x.get("mean"))
-        sx = _to_float(tgt_x.get("sd"))
-        my = _to_float(tgt_y.get("mean"))
-        sy = _to_float(tgt_y.get("sd"))
-
-        if not (mx and sx and my and sy):
-            ax.text(0.5, 0.5, "Thiếu Target Mean/SD", ha='center', va='center')
+        N = len(x_vals)
+        if N < 2:
+            ax.text(0.5, 0.5, "Cần ít nhất 2 ngày chung\nđể tính SD", ha='center', va='center')
             canvas.draw()
             return
 
-        # 1. Chuyển đổi sang Z-Score (Standardized Difference Index - SDI)
-        # Z = (Value - Mean) / SD
+        # 🌟 FIX TOÁN HỌC: Dùng Lab Mean & Lab SD thực tế để tính SDI (Z-Score)
+        mx, sx = np.mean(x_vals), np.std(x_vals, ddof=1)
+        my, sy = np.mean(y_vals), np.std(y_vals, ddof=1)
+
+        if sx == 0 or sy == 0:
+            ax.text(0.5, 0.5, "SD = 0 (Không thể vẽ)", ha='center', va='center')
+            canvas.draw()
+            return
+
         z_x = np.array([(v - mx) / sx for v in x_vals])
         z_y = np.array([(v - my) / sy for v in y_vals])
-        N = len(z_x)
 
-        if N == 0:
-            ax.text(0.5, 0.5, "Không có dữ liệu chung", ha='center')
-            canvas.draw()
-            return
-
-        # 2. Tính toán Khoảng cách & Phân loại
-        # - Khoảng cách đến tâm (0,0): Đánh giá rủi ro tổng thể
         dist_center = np.sqrt(z_x ** 2 + z_y ** 2)
-
-        # - Khoảng cách đến đường chéo y=x: Đánh giá Lỗi Hệ thống vs Ngẫu nhiên
-        # Công thức khoảng cách từ điểm (x0, y0) đến đường ax + by + c = 0 (ở đây x - y = 0)
-        # d = |x0 - y0| / sqrt(1^2 + (-1)^2) = |x0 - y0| / sqrt(2)
         dist_diag = np.abs(z_x - z_y) / np.sqrt(2)
 
-        # Ngưỡng phân loại: Điểm nằm trong vòng 1SD quanh đường chéo là "Hệ thống"
         THRESHOLD_SYS = 0.8
         is_systematic = dist_diag <= THRESHOLD_SYS
         is_random = ~is_systematic
 
-        # Thống kê
-        count_sys = np.sum(is_systematic)
-        perc_sys = (count_sys / N) * 100
+        perc_sys = (np.sum(is_systematic) / N) * 100
         perc_rnd = 100 - perc_sys
         avg_dist = np.mean(dist_center)
 
-        # 3. Vẽ Vùng Rủi Ro (Visual Zones)
-        # Vòng tròn 2SD (An toàn)
         circle_2sd = patches.Circle((0, 0), 2, fill=False, edgecolor='#2E7D32', linestyle='--', linewidth=1.5,
-                                    label='Giới hạn 2SD')
+                                    label='2SD')
         ax.add_patch(circle_2sd)
-        # Vòng tròn 3SD (Nguy hiểm)
         circle_3sd = patches.Circle((0, 0), 3, fill=False, edgecolor='#C62828', linestyle='-', linewidth=1.5,
-                                    label='Giới hạn 3SD')
+                                    label='3SD')
         ax.add_patch(circle_3sd)
 
-        # Vùng Lỗi Hệ thống (Dải màu dọc đường chéo)
         diag_range = np.linspace(-5, 5, 100)
-        # Vẽ dải bao quanh đường y=x với độ rộng THRESHOLD_SYS * sqrt(2) theo chiều y
-        offset_y = THRESHOLD_SYS * np.sqrt(2)
-        # Thực tế đơn giản hơn: y_upper = x + offset, y_lower = x - offset
-        # Vì dist_diag = |x-y|/sqrt(2) <= T  => |x-y| <= T*sqrt(2) => y thuộc [x - T*sqrt(2), x + T*sqrt(2)]
         offset = THRESHOLD_SYS * 1.414
         ax.fill_between(diag_range, diag_range - offset, diag_range + offset, color='#FFF3E0', alpha=0.5,
-                        label='Vùng Lỗi Hệ thống')
-        ax.plot(diag_range, diag_range, color='gray', linestyle=':', alpha=0.5)  # Đường tâm y=x
+                        label='Lỗi Hệ thống')
+        ax.plot(diag_range, diag_range, color='gray', linestyle=':', alpha=0.5)
 
-        # 4. Tô màu Điểm dữ liệu (Color Logic)
         colors = []
         for i in range(N):
             d = dist_center[i]
             if d > 3.0:
-                colors.append('#D32F2F')  # Đỏ (Vi phạm 3SD)
+                colors.append('#D32F2F')
             elif d > 2.0:
-                # Cảnh báo: Phân loại màu theo loại lỗi
                 if is_systematic[i]:
-                    colors.append('#EF6C00')  # Cam (Cảnh báo Hệ thống)
+                    colors.append('#EF6C00')
                 else:
-                    colors.append('#9C27B0')  # Tím (Cảnh báo Ngẫu nhiên)
+                    colors.append('#9C27B0')
             else:
-                colors.append('#388E3C')  # Xanh (Tốt)
+                colors.append('#388E3C')
 
         ax.scatter(z_x, z_y, c=colors, s=45, alpha=0.8, edgecolors='white', zorder=5)
 
-        # 5. Hộp Thống kê (Stats Box)
-        stats_msg = (
-            f"N = {N}\n"
-            f"Hệ thống: {perc_sys:.1f}%\n"
-            f"Ngẫu nhiên: {perc_rnd:.1f}%\n"
-            f"K/c TB: {avg_dist:.2f}σ"
-        )
+        stats_msg = f"N = {N}\nSys Error: {perc_sys:.1f}%\nRnd Error: {perc_rnd:.1f}%\nAvg Dist: {avg_dist:.2f}σ"
         props = dict(boxstyle='round', facecolor='white', alpha=0.9, edgecolor='#BDBDBD')
-        ax.text(0.05, 0.95, stats_msg, transform=ax.transAxes, fontsize=8,
-                verticalalignment='top', bbox=props, zorder=6)
+        ax.text(0.05, 0.95, stats_msg, transform=ax.transAxes, fontsize=8, verticalalignment='top', bbox=props,
+                zorder=6)
 
-        # 6. Thiết lập Trục & Nhãn
         ax.axhline(0, color='gray', linestyle='-', linewidth=0.8, alpha=0.3)
         ax.axvline(0, color='gray', linestyle='-', linewidth=0.8, alpha=0.3)
 
         limit = 4.5
         ax.set_xlim(-limit, limit)
         ax.set_ylim(-limit, limit)
-        ax.set_aspect('equal', adjustable='box')  # Đảm bảo hình tròn không bị méo
+        ax.set_aspect('equal', adjustable='box')
 
         ax.set_xlabel("Mức X (Z-Score)", fontsize=9)
         ax.set_ylabel("Mức Y (Z-Score)", fontsize=9)
         ax.set_title(title, fontsize=10, fontweight='bold')
-        ax.grid(True, linestyle=':', alpha=0.4)
-
-        # Legend nhỏ gọn
         ax.legend(loc='lower right', fontsize=7, framealpha=0.8)
 
         canvas.draw()
@@ -374,58 +338,41 @@ class IQCYoudenPlotTab(QWidget):
             return
 
         dep = self.cb_dep.currentText()
-        test = self.cb_test.currentText()
-        frm = self.dt_from.date().toString("yyyy-MM-dd")
-        to = self.dt_to.date().toString("yyyy-MM-dd")
+        frm, to = self.dt_from.date().toString("yyyy-MM-dd"), self.dt_to.date().toString("yyyy-MM-dd")
 
-        l1 = get_combo_id(self.cb_lot_l1)
-        l2 = get_combo_id(self.cb_lot_l2)
-        l3 = get_combo_id(self.cb_lot_l3)
+        aliases = self.cb_test.currentData()
+        l1, l2, l3 = get_combo_id(self.cb_lot_l1), get_combo_id(self.cb_lot_l2), get_combo_id(self.cb_lot_l3)
 
-        if not (test and l1 and (l2 or l3)):
+        if not (aliases and l1 and (l2 or l3)):
             QMessageBox.warning(self, "Thiếu thông tin", "Vui lòng chọn Xét nghiệm, Lô L1 và ít nhất Lô L2 hoặc L3.")
             return
 
-        # Clear cũ
         if HAS_MPL:
-            self.fig_12.clear()
-            self.fig_13.clear()
-            self.fig_23.clear()
-            self.canvas_12.draw()
-            self.canvas_13.draw()
-            self.canvas_23.draw()
+            for fig, cv in zip([self.fig_12, self.fig_13, self.fig_23],
+                               [self.canvas_12, self.canvas_13, self.canvas_23]):
+                fig.clear()
+                cv.draw()
 
-        # Lấy dữ liệu L1 (Base)
-        d1 = self._get_data(dep, test, l1, "L1", frm, to)
-        t1 = self.catalog_service.get_target_by_lot(test, "L1", l1)
+        d1 = self._get_data_by_alias(dep, aliases, l1, "L1", frm, to)
 
-        # Helper vẽ cặp
-        def process_pair(la, lb, da, db, ta, tb, fig, cv, title):
-            # Tìm ngày chung
+        def process_pair(la, lb, da, db, fig, cv, title):
             common_dates = sorted(list(set(da.keys()) & set(db.keys())))
-            if common_dates:
-                xa = [da[d] for d in common_dates]
-                yb = [db[d] for d in common_dates]
-                self._plot_youden(fig, cv, xa, yb, ta, tb, title)
+            if len(common_dates) >= 2:
+                xa, yb = [da[d] for d in common_dates], [db[d] for d in common_dates]
+                self._plot_youden(fig, cv, xa, yb, title)
             else:
-                self._draw_empty_msg(fig, cv, "Không có dữ liệu chung theo ngày")
+                self._draw_empty_msg(fig, cv, "Không đủ dữ liệu chung\n(Cần ≥ 2 ngày)")
 
-        # Cặp L1-L2
         if l2:
-            d2 = self._get_data(dep, test, l2, "L2", frm, to)
-            t2 = self.catalog_service.get_target_by_lot(test, "L2", l2)
-            process_pair(l1, l2, d1, d2, t1, t2, self.fig_12, self.canvas_12, "L1 vs L2")
+            d2 = self._get_data_by_alias(dep, aliases, l2, "L2", frm, to)
+            process_pair(l1, l2, d1, d2, self.fig_12, self.canvas_12, "L1 vs L2")
 
-        # Cặp L1-L3
         if l3:
-            d3 = self._get_data(dep, test, l3, "L3", frm, to)
-            t3 = self.catalog_service.get_target_by_lot(test, "L3", l3)
-            process_pair(l1, l3, d1, d3, t1, t3, self.fig_13, self.canvas_13, "L1 vs L3")
+            d3 = self._get_data_by_alias(dep, aliases, l3, "L3", frm, to)
+            process_pair(l1, l3, d1, d3, self.fig_13, self.canvas_13, "L1 vs L3")
 
-        # Cặp L2-L3
         if l2 and l3:
-            # d2, t2, d3, t3 đã có ở trên
-            process_pair(l2, l3, d2, d3, t2, t3, self.fig_23, self.canvas_23, "L2 vs L3")
+            process_pair(l2, l3, d2, d3, self.fig_23, self.canvas_23, "L2 vs L3")
 
     def _draw_empty_msg(self, fig, canvas, msg):
         fig.clear()

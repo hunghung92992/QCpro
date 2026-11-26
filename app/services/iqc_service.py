@@ -3,6 +3,7 @@
 app/services/iqc_service.py
 (PHIÊN BẢN MASTER - TÍCH HỢP WESTGARD PIPELINE & ORM)
 Tự động tính toán Z-Score, Pass/Fail và dán nhãn lỗi Westgard.
+Đã fix lỗi get_history 'is_active' và tối ưu Parser.
 """
 
 from __future__ import annotations
@@ -11,15 +12,14 @@ import datetime as dt
 import json, os
 
 # Import SQLAlchemy
-from sqlalchemy import desc, asc, func
-
+from sqlalchemy import desc, asc, func,or_
 # Imports từ core ORM
 from app.core.database_orm import SessionLocal
 from app.models.iqc_models import IQCRun, IQCResult
 from app.models.catalog_models import CatalogAnalyte
 
 # 🌟 IMPORT BỘ NÃO WESTGARD
-from app.utils.westgard import eval_rules, get_highest_priority_violation
+from app.utils.westgard import eval_rules, get_highest_priority_violation, eval_multilevel
 
 try:
     import pandas as pd
@@ -47,6 +47,38 @@ def _to_bool(x: Any) -> Optional[int]:
         return 0
     return None
 
+
+
+# 🌟 THÊM HÀM GỌT TÊN XÉT NGHIỆM VÀO ĐÂY 🌟
+def standardize_test_code(raw_name: str) -> str:
+    """Hàm gọt giũa tên xét nghiệm từ dài ngoằng về chuẩn mã ngắn"""
+    if not raw_name: return ""
+    raw_upper = str(raw_name).upper()
+
+    rescue_map = {
+        "ALT": ["ALT", "GPT"],
+        "AST": ["AST", "GOT"],
+        "GGT": ["GGT", "GAMA GLUTAMYL"],
+        "AU": ["ACID URIC", "URIC", "UA", "AU"],
+        "ALB": ["ALBUMIN", "ALB"],
+        "CHO": ["CHOLESTEROL", "CHO"],
+        "CRE": ["CREATININ", "CREA", "CRE"],
+        "GLU": ["GLUCOSE", "GLU"],
+        "HDL": ["HDL"],
+        "LDL": ["LDL"],
+        "PRO": ["PROTEIN", "PRO"],
+        "TRI": ["TRIGLYCERID", "TRI"],
+        "UREA": ["UREA", "URE", "URÊ", "URÊA"],
+        "FE": ["SẮT", "FE", "IRON"],
+        "CA": ["CALCI", "CANXI", "CA"]
+    }
+
+    for standard_code, keywords in rescue_map.items():
+        if any(kw in raw_upper for kw in keywords):
+            return standard_code
+
+    return str(raw_name).strip()
+
 # ------------------------------------------------------------
 # IQCService (Master Pipeline)
 # ------------------------------------------------------------
@@ -66,18 +98,20 @@ class IQCService:
         run_time = f"{run_date} 12:00:00"
         db = self._get_db()
         try:
+            # 👉 Đã bổ sung "department" vào chuỗi lưu trữ
             meta_note = json.dumps({
                 "levels_count": levels_count,
                 "run_type": run_type,
-                "device_name": device
+                "device_name": device,
+                "department": department
             })
 
             new_run = IQCRun(
                 run_date=run_date,
                 run_time=run_time,
-                department_id=None,
+                department_id=None,  # Vẫn để None nếu em quản lý qua JSON Note
                 operator=user,
-                device_id=None,
+                device_id=None,  # Vẫn để None nếu em quản lý qua JSON Note
                 note=meta_note,
                 sync_flag=1
             )
@@ -115,13 +149,15 @@ class IQCService:
             levels_count = levels_count or levels_count_default
             run_type = run_type or run_type_default
 
-            # Quy tắc mặc định (nếu chưa có DB cấu hình riêng)
             default_rules = {"1_3s", "1_2s", "2_2s", "R_4s", "4_1s", "10_x", "7_t"}
 
             for row_data in rows:
                 test_code = (row_data.get("test_code") or "").strip()
                 if not test_code: continue
                 unit = (row_data.get("unit") or "").strip()
+
+                test_level_data = {}
+                current_z_scores = {}
 
                 for lv_index in range(1, levels_count + 1):
                     level_str = f"L{lv_index}"
@@ -142,49 +178,123 @@ class IQCService:
                         bv = _to_bool(q_val)
                         if bv is not None:
                             val_str, val_bool, data_found = ("POS" if bv == 1 else "NEG"), bv, True
+                    elif run_type == "semi":
+                        cat_val = row_data.get(f"cat_{level_str}")
+                        if cat_val is not None:
+                            val_str, val_cat, data_found = str(cat_val), cat_val, True
 
                     if not data_found: continue
 
-                    # 🌟 BƯỚC 1: Tìm thông số mục tiêu (Mean/SD) từ Catalog
-                    analyte = db.query(CatalogAnalyte).filter(
-                        CatalogAnalyte.test_code == test_code,
-                        CatalogAnalyte.level == level_str,
-                        CatalogAnalyte.sync_flag != 2
-                    ).first()
+                    # 👉 BẮT LẤY TÊN LOT TỪ GIAO DIỆN GỬI XUỐNG
+                    lot_no_from_ui = row_data.get(f"lot_{level_str}", "")
+
+                    # BƯỚC 1: Tìm thông số mục tiêu (Tìm bằng Python để chống lỗi Unicode SQLite)
+                    tc_lower = test_code.lower().strip()
+                    lv_lower = level_str.lower().strip()
+
+                    candidates = db.query(CatalogAnalyte).filter(CatalogAnalyte.sync_flag != 2).all()
+
+                    analyte = None
+                    for a in candidates:
+                        a_lvl = str(getattr(a, 'level', '')).lower().strip()
+                        if a_lvl != lv_lower: continue
+
+                        a_tc = str(getattr(a, 'test_code', '')).lower().strip()
+                        a_tn = str(getattr(a, 'test_name', '')).lower().strip()
+                        a_lims = str(getattr(a, 'lims_code', '')).lower().strip()
+
+                        if tc_lower in [a_tc, a_tn, a_lims]:
+                            analyte = a
+                            break
 
                     analyte_id = analyte.id if analyte else None
-                    mean = analyte.mean if analyte and analyte.mean else 0.0
-                    sd = analyte.sd if analyte and analyte.sd else 0.0
+                    lot_id_current = analyte.lot_id if analyte else None
+
+                    mean = getattr(analyte, 'mean', 0.0) if analyte else 0.0
+                    sd = getattr(analyte, 'sd', 0.0) if analyte else 0.0
+                    sigma_val = getattr(analyte, 'sigma', None) if analyte else None
 
                     z_score = None
                     pass_fail = 1
                     violation_rule = None
 
-                    # 🌟 BƯỚC 2: Kích hoạt Westgard (Chỉ chạy định lượng có Mean/SD)
-                    if run_type == "quant" and mean != 0.0 and sd > 0.0:
-                        # Kéo 19 kết quả gần nhất để soi lịch sử
-                        history_records = db.query(IQCResult.value_num).join(IQCRun).filter(
+                    # BƯỚC 2: Kích hoạt Westgard Đơn mức
+                    if run_type == "quant" and sd > 0.0:
+                        query_history = db.query(IQCResult.value_num).join(IQCRun).filter(
                             IQCResult.test_code == test_code,
                             IQCResult.level == level_str,
                             IQCResult.value_num.isnot(None)
-                        ).order_by(IQCRun.run_date.desc(), IQCRun.run_time.desc()).limit(19).all()
+                        )
 
-                        # Đảo ngược: Cũ -> Mới, sau đó thêm điểm hiện tại vào cuối
+                        if lot_id_current:
+                            query_history = query_history.join(
+                                CatalogAnalyte, IQCResult.analyte_id == CatalogAnalyte.id
+                            ).filter(CatalogAnalyte.lot_id == lot_id_current)
+
+                        history_records = query_history.order_by(
+                            IQCRun.run_date.desc(),
+                            IQCRun.run_time.desc()
+                        ).limit(19).all()
+
                         history_vals = [r[0] for r in reversed(history_records)]
                         history_vals.append(val_num)
 
-                        # Gọi não bộ Westgard
-                        wg_result = eval_rules(history_vals, mean, sd, default_rules)
-                        z_score = wg_result.get("last_z")
-                        violated = wg_result.get("violated", [])
+                        z_score = round((val_num - mean) / sd, 2)
+                        wg_result = eval_rules(history_vals, mean, sd, default_rules, sigma=sigma_val)
 
+                        if wg_result.get("last_z") is not None:
+                            z_score = wg_result.get("last_z")
+
+                        violated = wg_result.get("violated", [])
                         if violated:
                             violation_rule = get_highest_priority_violation(violated)
-                            # Nếu lỗi không phải là 1_2s (Cảnh báo), thì đánh rớt (Fail = 0)
-                            if violation_rule != "1_2s":
-                                pass_fail = 0
+                            if violation_rule != "1_2s": pass_fail = 0
 
-                    # 🌟 BƯỚC 3: Lưu thẳng vào ORM
+                    # 👉 ĐỒNG BỘ MÃ LỖI: Ưu tiên lấy những gì Giao diện đã tính toán ra
+                    ui_pass_fail = row_data.get(f"pass_fail_{level_str}")
+                    ui_violation = row_data.get(f"violation_{level_str}")
+
+                    if ui_pass_fail is not None: pass_fail = ui_pass_fail
+                    if ui_violation: violation_rule = ui_violation
+
+                    test_level_data[level_str] = {
+                        "val_str": val_str,
+                        "val_num": val_num,
+                        "analyte_id": analyte_id,
+                        "z_score": z_score,
+                        "pass_fail": pass_fail,
+                        "violation_rule": violation_rule,
+
+                        # Cất tên LOT vào bộ nhớ tạm
+                        "lot_no": lot_no_from_ui
+                    }
+
+                    if z_score is not None:
+                        current_z_scores[level_str] = z_score
+
+                # BƯỚC 2.5: ĐÁNH GIÁ WESTGARD ĐA MỨC
+                if run_type == "quant" and len(current_z_scores) >= 2:
+                    multi_violations = eval_multilevel(current_z_scores)
+                    for lvl, m_rule in multi_violations.items():
+                        s_rule = test_level_data[lvl]["violation_rule"]
+                        combined_rules = [r for r in (s_rule, m_rule) if r]
+                        best_rule = get_highest_priority_violation(combined_rules) if combined_rules else None
+
+                        test_level_data[lvl]["violation_rule"] = best_rule
+                        if best_rule and best_rule != "1_2s":
+                            test_level_data[lvl]["pass_fail"] = 0
+
+                # BƯỚC 3: LƯU THẲNG VÀO ORM
+                for level_str, data in test_level_data.items():
+
+                    # 🌟 QUAN TRỌNG NHẤT: Đóng gói LOT và Department vào chuỗi JSON 🌟
+                    extra_note = json.dumps({
+                        "lot": data.get("lot_no", ""),
+                        "department": department or "",
+                        "sdi": data.get("z_score"),
+                        "violation": data.get("violation_rule")
+                    })
+
                     existing_result = db.query(IQCResult).filter(
                         IQCResult.run_id == str(run_id),
                         IQCResult.test_code == test_code,
@@ -192,29 +302,42 @@ class IQCService:
                     ).first()
 
                     if existing_result:
-                        existing_result.value = val_str
-                        existing_result.value_num = val_num
+                        existing_result.value = data["val_str"]
+                        existing_result.value_num = data["val_num"]
                         existing_result.unit = unit
-                        existing_result.analyte_id = analyte_id
-                        existing_result.z_score = z_score
-                        existing_result.pass_fail = pass_fail
-                        existing_result.violation_rule = violation_rule
+                        existing_result.analyte_id = data["analyte_id"]
+
+                        if hasattr(existing_result, 'z_score'): existing_result.z_score = data["z_score"]
+                        existing_result.pass_fail = data["pass_fail"]
+                        if hasattr(existing_result, 'violation_rule'): existing_result.violation_rule = data[
+                            "violation_rule"]
+
+                        existing_result.note = extra_note  # Ghi đè NOTE
                         existing_result.sync_flag = 1
                     else:
-                        new_res = IQCResult(
-                            run_id=str(run_id),
-                            test_code=test_code,
-                            level=level_str,
-                            value=val_str,
-                            value_num=val_num,
-                            unit=unit,
-                            analyte_id=analyte_id,
-                            z_score=z_score,
-                            pass_fail=pass_fail,
-                            violation_rule=violation_rule,
-                            is_active=1,
-                            sync_flag=1
-                        )
+                        # Cách khởi tạo an toàn bằng dictionary (dict), không sợ văng app
+                        params = {
+                            "run_id": str(run_id),
+                            "test_code": test_code,
+                            "level": level_str,
+                            "value": data["val_str"],
+                            "value_num": data["val_num"],
+                            "unit": unit,
+                            "analyte_id": data["analyte_id"],
+                            "pass_fail": data["pass_fail"],
+                            "note": extra_note,  # Ghi NOTE
+                            "sync_flag": 1
+                        }
+
+                        # Chỉ gán vào Model nếu Model thực sự có cột đó
+                        if hasattr(IQCResult, 'z_score'): params["z_score"] = data["z_score"]
+                        if hasattr(IQCResult, 'violation_rule'): params["violation_rule"] = data["violation_rule"]
+                        if hasattr(IQCResult, 'is_active'):
+                            params["is_active"] = 1
+                        elif hasattr(IQCResult, 'active'):
+                            params["active"] = 1
+
+                        new_res = IQCResult(**params)
                         db.add(new_res)
                     n_saved += 1
 
@@ -226,8 +349,6 @@ class IQCService:
             raise e
         finally:
             db.close()
-
-
     # -------------- LIST/GET RESULTS (Đọc kết quả) --------------
 
     def get_history(self,
@@ -241,40 +362,36 @@ class IQCService:
                     sort_order: str = "DESC",
                     active_only: bool = False
                     ) -> List[Dict[str, Any]]:
-        """
-        Lấy lịch sử kết quả.
-        """
+        """Lấy lịch sử kết quả (Đã bọc lót Westgard & Python Filter)."""
         db = self._get_db()
         try:
-            # Query cơ bản Join Run và Result
             query = db.query(IQCResult, IQCRun).join(IQCRun, IQCResult.run_id == IQCRun.id)
 
-            # 2. Date Range
             if run_date_from and run_date_to:
                 query = query.filter(IQCRun.run_date.between(run_date_from, run_date_to))
             elif run_date_from:
-                query = query.filter(IQCRun.run_date == run_date_from)
+                query = query.filter(IQCRun.run_date >= run_date_from)
             elif run_date_to:
                 query = query.filter(IQCRun.run_date <= run_date_to)
 
-            # 3. Test Code
-            if test_code:
-                query = query.filter(func.lower(IQCResult.test_code) == test_code.lower())
+            # ❌ ĐÃ BỎ LỌC test_code BẰNG SQL ❌
+            # Vì SQLite phân biệt Hoa/Thường và Tiếng Việt rất kém,
+            # Ta sẽ dời việc lọc test_code xuống xử lý bằng Python ở vòng lặp bên dưới.
 
-            # 4. Level
             if level:
-                query = query.filter(func.lower(IQCResult.level) == level.lower())
+                query = query.filter(func.lower(IQCResult.level) == level.lower().strip())
 
-            # 5. Lot No (Tìm trong Note)
             if lot_no:
-                if "%" in lot_no:
-                    query = query.filter(IQCResult.note.ilike(f"%{lot_no}%"))
-                else:
-                    query = query.filter(IQCResult.note.ilike(f"%{lot_no}%"))
+                query = query.filter(IQCResult.note.ilike(f"%{lot_no.strip()}%"))
 
-            # 6. Active Only
+            # [FIXED] Xử lý an toàn cột trạng thái
             if active_only:
-                query = query.filter(IQCResult.is_active == 1)
+                if hasattr(IQCResult, 'is_active'):
+                    query = query.filter(IQCResult.is_active == 1)
+                elif hasattr(IQCResult, 'active'):
+                    query = query.filter(IQCResult.active == 1)
+                elif hasattr(IQCResult, 'status'):
+                    query = query.filter(IQCResult.status == 'active')
 
             # --- Sắp xếp ---
             if (sort_order or "DESC").upper() == "ASC":
@@ -282,14 +399,28 @@ class IQCService:
             else:
                 query = query.order_by(desc(IQCRun.run_date), desc(IQCRun.run_time), desc(IQCResult.id))
 
-            # --- Giới hạn ---
-            query = query.limit(limit)
+            # 👉 MẸO: Nới lỏng SQL limit một chút vì ta lọc bằng Python,
+            # để đảm bảo lúc nào cũng lấy đủ số lượng 'limit' thực tế.
+            query = query.limit(limit * 5 if test_code else limit)
 
-            # --- Execute & Map to Dict ---
             results = query.all()
             data_list = []
 
+            # 👉 CHUẨN BỊ TỪ KHÓA ĐỂ LỌC BẰNG PYTHON (Đưa tất cả về chữ thường)
+            tc_target_lower = test_code.lower().strip() if test_code else None
+
             for res, run in results:
+                # 🌟 KHIÊN BẢO VỆ 1: Lọc test_code bằng Python (Vô đối với Tiếng Việt, In Hoa, In Thường)
+                if tc_target_lower:
+                    db_tc = (res.test_code or "").lower().strip()
+                    if db_tc != tc_target_lower:
+                        continue  # Bỏ qua dòng này nếu tên xét nghiệm không khớp
+
+                # 🌟 KHIÊN BẢO VỆ 2: Đảm bảo số lượng trả về chuẩn đúng giới hạn limit
+                if len(data_list) >= limit:
+                    break
+
+                # 1. Trích xuất extra từ IQCResult (note)
                 extra = {}
                 try:
                     if res.note and "{" in res.note:
@@ -297,23 +428,44 @@ class IQCService:
                 except:
                     pass
 
+                # 2. Trích xuất thông tin từ IQCRun (note) - Lấy Thiết bị & Phòng ban
+                run_meta = {}
+                try:
+                    if run.note and "{" in run.note:
+                        run_meta = json.loads(run.note)
+                except:
+                    pass
+
+                # An toàn lấy giá trị is_active để trả về UI
+                is_act = getattr(res, 'is_active', getattr(res, 'active', 1))
+
                 item = {
                     "id": str(res.id),
                     "run_date": run.run_date,
                     "run_time": run.run_time,
                     "user": run.operator,
-                    "run_type": extra.get("run_type", "quant"),
+
+                    # Ưu tiên lấy từ run_meta, nếu không có thì lấy từ extra
+                    "run_type": run_meta.get("run_type", extra.get("run_type", "quant")),
                     "test_code": res.test_code,
                     "level": res.level,
-                    "department": extra.get("department", ""),
+
+                    # Kéo Thiết bị và Phòng ban
+                    "department": run_meta.get("department", extra.get("department", "")),
+                    "device": run_meta.get("device_name", ""),
+
                     "value": res.value,
                     "unit": res.unit,
                     "lot": extra.get("lot", ""),
                     "value_num": res.value_num,
                     "pass_fail": res.pass_fail,
-                    "sdi": extra.get("sdi"),
+
+                    # Kéo mã WESTGARD từ DB lên
+                    "violation_rule": getattr(res, 'violation_rule', ''),
+
+                    "sdi": extra.get("sdi", getattr(res, 'z_score', None)),
                     "note": res.note,
-                    "is_active": res.is_active,
+                    "is_active": is_act,
                     "value_cat": extra.get("value_cat"),
                     "value_score": extra.get("value_score"),
                     "value_bool": extra.get("value_bool")
@@ -334,7 +486,7 @@ class IQCService:
         try:
             res = db.query(IQCResult).filter(IQCResult.id == str(result_id)).first()
             if res:
-                res.note = note  # Lưu ý: Cân nhắc nối chuỗi nếu muốn giữ JSON cũ
+                res.note = note
                 res.sync_flag = 1
                 db.commit()
                 return True
@@ -352,7 +504,10 @@ class IQCService:
         try:
             res = db.query(IQCResult).filter(IQCResult.id == str(result_id)).first()
             if res:
-                res.is_active = 1 if is_active else 0
+                if hasattr(res, 'is_active'):
+                    res.is_active = 1 if is_active else 0
+                elif hasattr(res, 'active'):
+                    res.active = 1 if is_active else 0
                 res.sync_flag = 1
                 db.commit()
                 return True
@@ -365,12 +520,10 @@ class IQCService:
             db.close()
 
     # ------------------------------------------------------------
-    # IMPORT EXCEL (Đã hoàn thiện logic Mapping)
+    # IMPORT EXCEL
     # ------------------------------------------------------------
     def import_qc_from_excel(self, file_path: str, lot_id: str) -> Dict[str, Any]:
-        """
-        Nhập QC từ Excel. Tự động nhận diện Test dựa trên LIMS Code hoặc Test Code.
-        """
+        """Nhập QC từ Excel. Tự động nhận diện Test dựa trên LIMS Code hoặc Test Code."""
         try:
             from openpyxl import load_workbook
         except ImportError:
@@ -380,8 +533,6 @@ class IQCService:
         count_success = 0
 
         try:
-            # 1. LẤY MAPPING: Tạo từ điển { "TÊN_CỘT_EXCEL" : Analyte_Object }
-            # Lấy tất cả xét nghiệm của Lot đang chọn
             analytes = session.query(CatalogAnalyte).filter(
                 CatalogAnalyte.lot_id == str(lot_id),
                 CatalogAnalyte.sync_flag != 2
@@ -389,43 +540,29 @@ class IQCService:
 
             mapping = {}
             for a in analytes:
-                # Ưu tiên map theo LIMS Code (nhập từ bảng Mapping Dialog)
-                if a.lims_code:
-                    mapping[a.lims_code.strip().lower()] = a
-
-                # Fallback: Map theo Test Code (nếu không có LIMS Code)
-                if a.test_code:
-                    mapping[a.test_code.strip().lower()] = a
-
-                # Fallback: Map theo Tên xét nghiệm
-                if a.test_name:
-                    mapping[a.test_name.strip().lower()] = a
+                if a.lims_code: mapping[a.lims_code.strip().lower()] = a
+                if a.test_code: mapping[a.test_code.strip().lower()] = a
+                if a.test_name: mapping[a.test_name.strip().lower()] = a
 
             if not mapping:
-                return {"success": False, "msg": "Lot này chưa có xét nghiệm nào. Hãy vào Danh mục để tạo trước."}
+                return {"success": False, "msg": "Lot này chưa có xét nghiệm nào."}
 
-            # 2. ĐỌC FILE EXCEL
             wb = load_workbook(file_path, data_only=True)
-            ws = wb.active  # Lấy sheet đầu tiên
+            ws = wb.active
 
-            # Lấy dòng Header (Dòng 1)
             headers = []
             for cell in ws[1]:
                 headers.append(str(cell.value).strip().lower() if cell.value else "")
 
-            # 3. DUYỆT TỪNG DÒNG DỮ LIỆU (Từ dòng 2 trở đi)
             for row in ws.iter_rows(min_row=2, values_only=True):
-                # Cột A (index 0) là Ngày tháng
                 raw_date = row[0]
                 if not raw_date: continue
 
-                # Xử lý ngày tháng (Hỗ trợ nhiều định dạng)
                 run_date_str = dt.datetime.now().strftime("%Y-%m-%d")
                 if isinstance(raw_date, (dt.datetime, dt.date)):
                     run_date_str = raw_date.strftime("%Y-%m-%d")
                 else:
                     try:
-                        # Thử parse chuỗi ngày phổ biến
                         for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d"):
                             try:
                                 run_date_str = dt.datetime.strptime(str(raw_date), fmt).strftime("%Y-%m-%d")
@@ -435,8 +572,6 @@ class IQCService:
                     except:
                         pass
 
-                # Tạo phiên chạy (Run) mới cho dòng này
-                # (User là 'ExcelImport' để dễ phân biệt)
                 run_id = self.create_run(
                     run_date=run_date_str,
                     user="ExcelImport",
@@ -444,45 +579,38 @@ class IQCService:
                     department="General"
                 )
 
-                # Duyệt qua các cột kết quả
                 for idx, val in enumerate(row):
-                    if idx == 0: continue  # Bỏ qua cột ngày
+                    if idx == 0: continue
                     if idx >= len(headers): break
 
                     header = headers[idx]
 
-                    # KIỂM TRA: Tên cột có trong Mapping không?
                     if header in mapping:
                         analyte = mapping[header]
 
-                        val_num = _to_float(val)  # Hàm helper có sẵn trong file này
+                        val_num = _to_float(val)
                         if val_num is None: continue
 
-                        # Tính toán SDI ngay lập tức
-                        # Lưu ý: Dùng getattr để tránh lỗi nếu cột chưa có
                         mean = getattr(analyte, 'mean', 0) or 0
                         sd = getattr(analyte, 'sd', 1) or 1
                         sdi = 0.0
                         if sd > 0:
                             sdi = (val_num - mean) / sd
 
-                        # Lưu metadata vào Note
                         note_data = {
                             "sdi": round(sdi, 2),
                             "lot_id": str(lot_id),
                             "import_source": "excel"
                         }
 
-                        # Tạo kết quả
                         new_res = IQCResult(
                             run_id=str(run_id),
                             test_code=analyte.test_code,
-                            # Nếu analyte có level thì dùng, không thì mặc định L1
-                            level=analyte.level if hasattr(analyte, 'level') and analyte.level else "L1",
+                            level=getattr(analyte, 'level', 'L1') or "L1",
                             value=str(val_num),
                             value_num=val_num,
                             unit=analyte.unit,
-                            pass_fail=1,  # Tạm để Đạt, Rule check sẽ chạy sau khi hiển thị
+                            pass_fail=1,
                             is_active=1,
                             sync_flag=1,
                             note=json.dumps(note_data)
@@ -500,67 +628,9 @@ class IQCService:
             session.close()
 
     # =========================================================================
-    # [CORE] LOGIC GIẢI MÃ DỮ LIỆU (Dùng chung cho FILE và TCP)
+    # [CORE] LOGIC GIẢI MÃ DỮ LIỆU CHUNG (Thay thế _parse_raw_data)
     # =========================================================================
-    def _parse_raw_data(self, content: str) -> List[Dict]:
-        """Hàm nội bộ: Chuyển đổi chuỗi thô (ASTM/Text) thành danh sách kết quả"""
-        results = []
-        try:
-            # 1. Nhận diện ASTM (Có chứa các ký tự đặc trưng như R|... hoặc H|\...)
-            if "R|" in content or "H|" in content:
-                lines = content.split('\n')
-                for line in lines:
-                    line = line.strip()
-                    if line.startswith('R|'):  # Dòng Result trong ASTM
-                        parts = line.split('|')
-                        # Cấu trúc ASTM chuẩn: R|seq|TEST^^^|...|VALUE|...
-                        # Index thường là: 2=TestCode, 8=Value (tùy máy)
-                        if len(parts) >= 9:
-                            test_code = parts[2].strip()
-                            value = parts[8].strip()
 
-                            # Xử lý mã phụ (VD: GOT^...)
-                            if '^' in test_code:
-                                test_code = test_code.split('^')[0]
-
-                            # Một số máy đặt Value ở index khác, cần linh hoạt check
-                            if not value and len(parts) > 3:
-                                # Fallback logic nếu cần
-                                pass
-
-                            if test_code and value:
-                                results.append({"test_code": test_code, "value": value})
-
-            # 2. Nhận diện Text/CSV đơn giản (Test,Value)
-            else:
-                lines = content.split('\n')
-                for line in lines:
-                    line = line.strip()
-                    if not line: continue
-
-                    parts = []
-                    if ',' in line:
-                        parts = line.split(',')
-                    elif '\t' in line:
-                        parts = line.split('\t')
-                    elif '|' in line:
-                        parts = line.split('|')
-                    else:
-                        parts = line.split()
-
-                    if len(parts) >= 2:
-                        results.append({
-                            "test_code": parts[0].strip(),
-                            "value": parts[1].strip()
-                        })
-        except Exception as e:
-            print(f"[Parser] Lỗi giải mã: {e}")
-
-        return results
-
-    # =========================================================================
-    # HÀM DÙNG CHUNG: PHÂN TÍCH DỮ LIỆU (CORE PARSER)
-    # =========================================================================
     def _parse_data_common(self, content: str) -> List[Dict]:
         """
         [CORE] Phân tích chuỗi dữ liệu (ASTM hoặc Text/CSV).
@@ -577,46 +647,38 @@ class IQCService:
                 # --- A. XỬ LÝ ASTM (Bắt đầu bằng R|) ---
                 if 'R|' in line:
                     parts = line.split('|')
-                    # Cấu trúc chuẩn: R | Seq | Test | Result | Unit | ... | ... | Value(Sphera)
-                    # Index:          0   1     2      3        4      ...   ...   8
-
                     if len(parts) > 2:
                         test_code = parts[2].strip()
                         value = ""
                         unit = ""
 
-                        # 1. LOGIC TÌM GIÁ TRỊ (VALUE)
-                        # Ưu tiên 1: Index 8 (Máy Sphera)
+                        # 1. Tìm GIÁ TRỊ (VALUE)
                         if len(parts) > 8 and parts[8].strip():
                             value = parts[8].strip()
-                        # Ưu tiên 2: Index 3 (ASTM Chuẩn - Result)
                         elif len(parts) > 3 and parts[3].strip():
-                            # Check kỹ nếu là số
                             val_check = parts[3].strip()
                             if val_check.replace('.', '', 1).isdigit(): value = val_check
-                        # Ưu tiên 3: Index 4 (Hiếm gặp, nhưng một số máy để Value ở đây)
                         elif len(parts) > 4 and parts[4].strip():
                             val_check = parts[4].strip()
-                            # Chỉ lấy nếu nó là số thuần túy
                             if val_check.replace('.', '', 1).isdigit(): value = val_check
 
-                        # 2. LOGIC TÌM ĐƠN VỊ (UNIT)
-                        # Thường nằm ở index 4.
-                        # Chỉ lấy nếu index 4 KHÔNG PHẢI là Value đã lấy ở trên.
+                        # 2. Tìm ĐƠN VỊ (UNIT)
                         if len(parts) > 4:
                             candidate = parts[4].strip()
                             if candidate and candidate != value:
                                 unit = candidate
 
-                        # Xử lý Test Code (Bỏ mã phụ sau ^, VD: GOT^...)
                         if '^' in test_code:
                             test_code = test_code.split('^')[0]
+
+                        # 🌟 BỌC THÉP TẠI ĐÂY: Ép tên dài thành tên ngắn 🌟
+                        test_code = standardize_test_code(test_code)
 
                         if test_code and value:
                             results.append({
                                 "test_code": test_code,
                                 "value": value,
-                                "unit": unit  # Trả về thêm Unit
+                                "unit": unit
                             })
 
                 # --- B. XỬ LÝ TEXT/CSV ---
@@ -625,11 +687,13 @@ class IQCService:
                     parts = line.split(sep)
                     if len(parts) >= 2:
                         t_c = parts[0].strip()
+
+                        # 🌟 BỌC THÉP TẠI ĐÂY: Ép tên cho cả file CSV/TXT 🌟
+                        t_c = standardize_test_code(t_c)
+
                         t_v = parts[1].strip()
-                        # Cố gắng lấy Unit ở cột 3 nếu có
                         t_u = parts[2].strip() if len(parts) > 2 else ""
 
-                        # Lọc dòng tiêu đề rác
                         if t_v.lower() not in ['value', 'kq', 'result', 'unit']:
                             results.append({
                                 "test_code": t_c,
@@ -643,22 +707,12 @@ class IQCService:
         return results
 
     # =========================================================================
-    # 5. DEVICE INTEGRATION (FILE - Ưu tiên tên File = Tên Lot)
+    # 5. DEVICE INTEGRATION (FILE)
     # =========================================================================
     def read_machine_file_by_lot(self, folder_path: str, lot_code: str, target_date: dt.date) -> List[Dict]:
-        """
-        Đọc file kết quả máy (Tìm theo tên Lot & Ngày).
-        Logic:
-        1. Quét thư mục tìm file có tên = lot_code (VD: 1234.astm).
-        2. Nếu thấy, đọc nội dung và phân tích.
-        3. [MỚI] Tự động gán mã Lot từ tên file vào kết quả (để đảm bảo không bị sót nếu nội dung file thiếu header Lot).
-        """
-        # 1. Validate đầu vào
         if not folder_path or not os.path.exists(folder_path) or not lot_code:
             return []
 
-        # 2. Tìm file (Quét thư mục - Không phân biệt hoa thường)
-        # Cách này giúp ta CHỈ MỞ 1 FILE duy nhất, không cần mở từng file để check.
         target_file = None
         SUPPORTED_EXTS = ['.astm', '.txt', '.csv']
 
@@ -666,29 +720,21 @@ class IQCService:
             all_files = os.listdir(folder_path)
             for fname in all_files:
                 name, ext = os.path.splitext(fname)
-                # So sánh tên file với Lot Code (case-insensitive)
                 if name.lower() == lot_code.lower() and ext.lower() in SUPPORTED_EXTS:
                     full_path = os.path.join(folder_path, fname)
-
-                    # Check ngày sửa đổi
                     mtime = os.path.getmtime(full_path)
                     file_date = dt.datetime.fromtimestamp(mtime).date()
                     if file_date == target_date:
                         target_file = full_path
                         break
-                    # else:
-                    #    print(f"[IQC] Thấy file {fname} nhưng sai ngày")
         except Exception as e:
             print(f"[IQC] Lỗi quét thư mục: {e}")
             return []
 
-        if not target_file:
-            return []
+        if not target_file: return []
 
-        # 3. Đọc nội dung & Gọi hàm Parse chung
         encodings_to_try = ['utf-8', 'latin-1', 'cp1252']
         results = []
-
         content = ""
         read_success = False
 
@@ -705,25 +751,16 @@ class IQCService:
 
         if read_success:
             results = self._parse_data_common(content)
-
-            # [CẬP NHẬT QUAN TRỌNG]
-            # Bổ sung tên Lot vào kết quả dựa trên tên File.
-            # Vì ta đã tìm đúng file "1234.astm", nên chắc chắn kết quả trong đó thuộc về Lot "1234".
             for item in results:
-                # Nếu parser chưa tìm thấy lot trong nội dung (hoặc file text đơn giản),
-                # thì gán cứng bằng tên file (lot_code).
                 if not item.get('lot'):
                     item['lot'] = lot_code
 
         return results
 
     # =========================================================================
-    # 6. TCP/IP INTEGRATION (LAN - Dựa trên logic của bạn)
+    # 6. TCP/IP INTEGRATION
     # =========================================================================
     def receive_data_via_tcp(self, ip: str, port: int, timeout: int = 5) -> List[Dict]:
-        """
-        Kết nối TCP/IP để nhận dữ liệu.
-        """
         raw_data = b""
         import socket
         import time
@@ -734,47 +771,34 @@ class IQCService:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                 s.settimeout(timeout)
                 s.connect((ip, int(port)))
-
-                # Chờ server kịp gửi
                 time.sleep(0.5)
 
                 start_time = time.time()
                 while True:
                     try:
                         chunk = s.recv(4096)
-                        if not chunk: break  # Kết nối đóng
+                        if not chunk: break
 
                         raw_data += chunk
-
-                        # Check ký tự kết thúc ASTM
                         if b'\x04' in chunk or b'\x03' in chunk:
                             print("[TCP] Đã nhận ký tự kết thúc (EOT/ETX).")
                             break
 
-                        # Logic chờ thêm gói tin sót
                         if raw_data and len(chunk) < 4096:
                             s.settimeout(1.0)
 
                     except socket.timeout:
                         if raw_data:
-                            print("[TCP] Timeout (đã có dữ liệu).")
                             break
                         if time.time() - start_time > timeout:
-                            print("[TCP] Timeout (chưa có dữ liệu).")
                             break
                         continue
-
         except Exception as e:
             print(f"[TCP] Lỗi kết nối: {e}")
             return []
 
-        if not raw_data:
-            print("[TCP] Buffer trống.")
-            return []
+        if not raw_data: return []
 
-        print(f"[TCP] Nhận {len(raw_data)} bytes.")
-
-        # Decode & Gọi hàm Parse chung
         content = ""
         encodings = ['utf-8', 'latin-1', 'cp1252']
         for enc in encodings:
@@ -784,84 +808,7 @@ class IQCService:
             except:
                 continue
 
-        # [QUAN TRỌNG] Gọi hàm chung, không viết lại logic parse ở đây
         results = self._parse_data_common(content)
-
-        print(f"[TCP] Phân tích được: {len(results)} kết quả.")
-        return results
-
-    # =========================================================================
-    # HÀM DÙNG CHUNG: PHÂN TÍCH DỮ LIỆU (PARSE)
-    # =========================================================================
-    def _parse_data_common(self, content: str) -> List[Dict]:
-        """
-        Hàm nội bộ: Phân tích chuỗi ASTM/Text -> Danh sách kết quả + Đơn vị
-        Dùng chung cho cả đọc File và TCP để đảm bảo logic đồng nhất.
-        """
-        results = []
-        try:
-            lines = content.splitlines()
-            for line in lines:
-                line = line.strip()
-                if not line: continue
-
-                # --- TRƯỜNG HỢP 1: ASTM (Bắt đầu bằng R|) ---
-                if 'R|' in line:
-                    parts = line.split('|')
-                    # Cấu trúc ASTM: R | Seq | Test | Result | Unit | ... | ... | Value(Sphera)
-                    # Index:         0   1     2      3        4      ...   ...   8
-
-                    if len(parts) > 2:
-                        test_code = parts[2].strip()
-                        value = ""
-                        unit = ""
-
-                        # 1. Lấy GIÁ TRỊ (Ưu tiên index 8, rồi đến 3, 4)
-                        if len(parts) > 8 and parts[8].strip():
-                            value = parts[8].strip()
-                        elif len(parts) > 3 and parts[3].strip():
-                            # Check kỹ nếu index 3 là số
-                            val_check = parts[3].strip()
-                            if val_check.replace('.', '', 1).isdigit(): value = val_check
-                        elif len(parts) > 4 and parts[4].strip():
-                            # Một số máy để value ở index 4 (hiếm gặp nhưng có)
-                            if parts[4].strip().replace('.', '', 1).isdigit(): value = parts[4].strip()
-
-                        # 2. [QUAN TRỌNG] Lấy ĐƠN VỊ (Thường ở index 4)
-                        # Lưu ý: Nếu index 4 đã bị lấy làm Value ở trên thì thôi, còn không thì nó là Unit
-                        if len(parts) > 4:
-                            candidate_unit = parts[4].strip()
-                            # Nếu candidate_unit không phải là số (Value) thì nó là Unit
-                            if not candidate_unit.replace('.', '', 1).isdigit():
-                                unit = candidate_unit
-
-                        # Xử lý Test Code (Bỏ mã phụ sau ^)
-                        if '^' in test_code: test_code = test_code.split('^')[0]
-
-                        if test_code and value:
-                            results.append({
-                                "test_code": test_code,
-                                "value": value,
-                                "unit": unit  # <-- Trả về Unit
-                            })
-
-                # --- TRƯỜNG HỢP 2: TEXT/CSV (Phẩy hoặc Tab) ---
-                elif ',' in line or '\t' in line:
-                    sep = ',' if ',' in line else '\t'
-                    parts = line.split(sep)
-                    if len(parts) >= 2:
-                        t_c = parts[0].strip()
-                        t_v = parts[1].strip()
-
-                        # Nếu file text có cột 3 là Unit (VD: GLU, 5.5, mmol/L)
-                        t_u = parts[2].strip() if len(parts) > 2 else ""
-
-                        if t_v.lower() not in ['value', 'kq', 'result']:
-                            results.append({"test_code": t_c, "value": t_v, "unit": t_u})
-
-        except Exception as e:
-            print(f"[Parser] Lỗi: {e}")
-
         return results
 
     # =========================================================================
@@ -870,83 +817,48 @@ class IQCService:
     def receive_data_via_serial(self, port: str, baudrate: int,
                                 parity: str = 'N', stopbits: int = 1,
                                 bytesize: int = 8, timeout: int = 5) -> List[Dict]:
-        """
-        Kết nối qua cổng COM (RS232) để nhận dữ liệu.
-        """
         raw_data = b""
         import time
         try:
-            import serial  # Yêu cầu thư viện pyserial
+            import serial
         except ImportError:
             print("[Serial] Chưa cài đặt module 'pyserial'")
             return []
 
-        print(f"[Serial] Đang mở cổng {port} (Baud: {baudrate})...")
-
         ser = None
         try:
-            # Map tham số Parity từ UI/DB sang Pyserial constant
             parity_map = {'N': serial.PARITY_NONE, 'E': serial.PARITY_EVEN, 'O': serial.PARITY_ODD}
             p_val = parity_map.get(str(parity).upper(), serial.PARITY_NONE)
 
-            # Khởi tạo kết nối Serial
             ser = serial.Serial(
-                port=port,
-                baudrate=int(baudrate),
-                bytesize=int(bytesize),
-                parity=p_val,
-                stopbits=int(stopbits),
-                timeout=timeout
+                port=port, baudrate=int(baudrate), bytesize=int(bytesize),
+                parity=p_val, stopbits=int(stopbits), timeout=timeout
             )
-
-            # Chờ một chút để cổng ổn định
             time.sleep(0.5)
 
-            # Vòng lặp đọc dữ liệu
             start_time = time.time()
             while True:
-                # Đọc từng block (nếu có)
                 if ser.in_waiting > 0:
                     chunk = ser.read(ser.in_waiting)
                     raw_data += chunk
-
-                    # [ASTM] Kiểm tra ký tự kết thúc (EOT \x04 hoặc ETX \x03)
-                    # File LOT1.astm của bạn kết thúc bằng L||N (thường đi kèm ETX/EOT ẩn)
                     if b'\x04' in chunk or b'\x03' in chunk:
-                        print("[Serial] Đã nhận ký tự kết thúc.")
                         break
-
-                    # Reset lại timeout cục bộ nếu đang nhận dữ liệu
                     start_time = time.time()
                 else:
-                    # Nếu buffer rỗng
-                    # 1. Nếu đã có dữ liệu rồi mà bỗng nhiên ngắt -> Đợi thêm 1s rồi dùng
                     if raw_data and (time.time() - start_time > 1.0):
-                        print("[Serial] Dữ liệu đã ngừng gửi.")
                         break
-
-                    # 2. Nếu chưa có dữ liệu -> Chờ đến khi hết Timeout tổng (5s)
                     if time.time() - start_time > timeout:
-                        print("[Serial] Timeout (Không có dữ liệu).")
                         break
-
-                    time.sleep(0.1)  # Ngủ ngắn để đỡ ngốn CPU
-
+                    time.sleep(0.1)
         except Exception as e:
             print(f"[Serial] Lỗi kết nối: {e}")
             return []
         finally:
             if ser and ser.is_open:
                 ser.close()
-                print("[Serial] Đã đóng cổng.")
 
-        if not raw_data:
-            print("[Serial] Buffer trống.")
-            return []
+        if not raw_data: return []
 
-        print(f"[Serial] Nhận {len(raw_data)} bytes.")
-
-        # Decode
         content = ""
         encodings = ['utf-8', 'latin-1', 'cp1252']
         for enc in encodings:
@@ -956,21 +868,13 @@ class IQCService:
             except:
                 continue
 
-        # [QUAN TRỌNG] Gọi lại hàm parse chung (để lấy Value index 8 và Unit index 4)
         results = self._parse_data_common(content)
-
-        print(f"[Serial] Phân tích được: {len(results)} kết quả.")
         return results
 
-    # [THÊM VÀO FILE iqc_service.py]
-
+    # --- DELETE / UPDATE RESULT ---
     def delete_result(self, result_id: str) -> bool:
-        """
-        Xóa vĩnh viễn một kết quả IQC khỏi Database (Hard Delete).
-        """
         db = self._get_db()
         try:
-            # Tìm và xóa dòng dữ liệu có id tương ứng
             db.query(IQCResult).filter(IQCResult.id == str(result_id)).delete()
             db.commit()
             return True
@@ -981,37 +885,26 @@ class IQCService:
         finally:
             db.close()
 
-# [THÊM VÀO CUỐI FILE iqc_service.py, TRONG CLASS IQCService]
-
     def update_result_value(self, result_id: str, new_val: str, new_unit: str, run_type: str = "quant") -> bool:
-        """
-        Cập nhật giá trị kết quả (Sửa từ Admin).
-        Tự động cập nhật value_num, value_bool tùy theo loại xét nghiệm.
-        """
         db = self._get_db()
         try:
             res = db.query(IQCResult).filter(IQCResult.id == str(result_id)).first()
-            if not res:
-                return False
+            if not res: return False
 
-            # Cập nhật thông tin chung
             res.value = new_val
             res.unit = new_unit
-            res.sync_flag = 1  # Đánh dấu để đồng bộ nếu cần
+            res.sync_flag = 1
 
-            # Cập nhật thông tin chi tiết theo loại
             rt = str(run_type).lower()
             if rt == 'quant':
-                res.value_num = _to_float(new_val) # Hàm _to_float đã có sẵn ở đầu file
+                res.value_num = _to_float(new_val)
             elif rt == 'qual':
-                b_val = _to_bool(new_val) # Hàm _to_bool đã có sẵn ở đầu file
+                b_val = _to_bool(new_val)
                 res.value_bool = b_val
-                # Chuẩn hóa text hiển thị cho định tính
                 if b_val == 1: res.value = "POS"
                 elif b_val == 0: res.value = "NEG"
             elif rt == 'semi':
                 res.value_cat = new_val
-                # Nếu nhập số cho bán định lượng, cũng lưu vào value_score
                 res.value_score = _to_float(new_val)
 
             db.commit()

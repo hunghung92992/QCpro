@@ -2,6 +2,7 @@
 """
 app/features/catalog/catalog_main_page.py
 (FIXED: Solved 'KeyError: mfg' and 'name' completely)
+(SECURITY: Blocked double-click for VIEWER to prevent opening edit dialog)
 """
 
 from __future__ import annotations
@@ -59,16 +60,30 @@ class CatalogMainPage(QWidget):
         "Đơn vị", "Giá trị đích / Mean", "SD / Khoảng tham chiếu", "TEa", "Ghi chú"
     ]
 
-    def __init__(self, current_username: str, current_role: str, current_department: str, parent=None):
+    def __init__(self, *args, **kwargs):
+        # 1. Lấy parent an toàn
+        parent = args[0] if args and isinstance(args[0], QWidget) else kwargs.get('parent')
         super().__init__(parent)
         self.setObjectName("CatalogMainPage")
 
-        self.username = current_username
-        self.role = (current_role or "").upper()
-        self.department = current_department or ""
-        self.is_elevated = self.role in ELEVATED_ROLES
+        # 2. "CHIẾU YÊU KÍNH": QUÉT MỌI HƯỚNG ĐỂ TÌM QUYỀN
+        self.role = "USER"
+        self.username = kwargs.get('current_username', "user")
+        self.department = kwargs.get('current_department', "")
 
-        # Khởi tạo Services
+        all_vals = [str(a).upper() for a in args] + [str(v).upper() for v in kwargs.values()]
+        for val in all_vals:
+            if val in ["VIEWER", "ADMIN", "SUPERADMIN", "QA", "TRUONG_KHOA"]:
+                self.role = val
+                break
+
+        if parent and hasattr(parent, 'role') and parent.role:
+            self.role = str(parent.role).upper()
+
+        self.is_elevated = self.role in ELEVATED_ROLES
+        self.is_viewer = (self.role == "VIEWER")  # 🌟 BIẾN BẢO MẬT 🌟
+
+        # 3. Khởi tạo Services
         self.catalog_service = CatalogService()
         self.dept_service = DepartmentService()
         self.audit_service = AuditService()
@@ -82,7 +97,6 @@ class CatalogMainPage(QWidget):
         self._load_lots()
         self._apply_permissions()
 
-        # Log truy cập
         try:
             self.audit_service.log_action(self.username, "OPEN_PAGE", target="catalog_main_page")
         except:
@@ -242,7 +256,10 @@ class CatalogMainPage(QWidget):
         self.b_add_analyte.clicked.connect(self._on_add_detail)
         self.b_edit_analyte.clicked.connect(self._on_edit_detail)
         self.b_del_analyte_multi.clicked.connect(self._on_del_detail_multi)
-        self.tbl.doubleClicked.connect(lambda: self._on_edit_detail())
+
+        # 🌟 BƯỚC 2: CHẶN CLICK ĐÚP CHUỘT NẾU LÀ VIEWER 🌟
+        if not getattr(self, 'is_viewer', False):
+            self.tbl.doubleClicked.connect(lambda: self._on_edit_detail())
 
         self.f_type.currentIndexChanged.connect(self._refresh_details_table)
         self.b_apply_filter.clicked.connect(self._apply_filters)
@@ -619,21 +636,35 @@ class CatalogMainPage(QWidget):
         path, _ = QFileDialog.getSaveFileName(self, "Lưu Excel", "qc_catalog.xlsx", "Excel (*.xlsx)")
         if path:
             try:
-                self.catalog_service.export_excel(path, lot_id=self.current_lot_id)
+                # 🌟 LẤY TOÀN BỘ ID CỦA CÁC LOT ĐANG ĐƯỢC CHỌN (BÔI XANH) 🌟
+                selected_items = self.list_lots.selectedItems()
+                selected_ids = [it.data(Qt.ItemDataRole.UserRole) for it in selected_items]
+
+                # Truyền danh sách ID xuống service để xuất file
+                if selected_ids:
+                    self.catalog_service.export_excel(path, lot_ids=selected_ids)
+                else:
+                    self.catalog_service.export_excel(path)  # Không chọn LOT nào thì xuất tất cả
+
                 InfoBar.success("Excel", f"Xuất thành công: {path}", parent=self)
             except Exception as e:
-                QMessageBox.critical(self, "Lỗi", str(e))
+                QMessageBox.critical(self, "Lỗi", f"Không thể xuất file: {str(e)}")
 
     def _import_excel_service(self):
         path, _ = QFileDialog.getOpenFileName(self, "Mở Excel", "", "Excel (*.xlsx)")
         if path:
             try:
+                # 🌟 TẦNG SERVICE SẼ TỰ ĐỘNG ĐỌC CẢ 2 SHEET (LOTS & ANALYTES) 🌟
                 res = self.catalog_service.import_excel(path, default_lot_id=self.current_lot_id)
-                QMessageBox.information(self, "Kết quả", f"Lots: {res.get('lots')}, Analytes: {res.get('analytes')}")
+                QMessageBox.information(self, "Kết quả Nhập",
+                                        f"Đã nhập thành công:\n- {res.get('lots')} LOT mới\n- {res.get('analytes')} Chỉ số Analytes")
+
+                # Tải lại danh sách LOT sau khi nhập xong
                 self._load_lots()
-                self._on_select_lot()
+                if self.list_lots.count() > 0:
+                    self.list_lots.setCurrentRow(0)
             except Exception as e:
-                QMessageBox.critical(self, "Lỗi", str(e))
+                QMessageBox.critical(self, "Lỗi", f"Không thể nhập file: {str(e)}")
 
     def _open_mapping_dialog(self):
         """Mở dialog mapping cho danh sách hiện tại"""

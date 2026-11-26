@@ -129,7 +129,7 @@ class ChangePasswordDialog(MessageBoxBase):
 # ============================================================================
 # MAIN WINDOW CLASS
 # ============================================================================
-class MainWindowFluent(FluentWindow):
+class MainWindow(FluentWindow):
     def __init__(self, user_data):
         super().__init__()
         self.user_data = user_data
@@ -160,6 +160,7 @@ class MainWindowFluent(FluentWindow):
 
         self.sync_thread.start()
         self.showMaximized()
+
 
     def _init_pages(self):
         """Khởi tạo tất cả các trang với xử lý lỗi tập trung"""

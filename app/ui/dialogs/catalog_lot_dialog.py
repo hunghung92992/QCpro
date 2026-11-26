@@ -221,7 +221,7 @@ class LotBaseDialog(MessageBoxBase):
             "level": self.cmbLevel.currentText(),
 
             # [SỬA LỖI MAPPING] Trả về đúng key device_sample_id
-            "device_sample_id": self.txtDeviceSampleID.text().strip(),
+            "device_sample_id": self.txtDeviceSampleID.text(),
 
             "department": self.cmbDepartment.currentText(),
             "mfg_date": self.dtMfg.date.toString(Qt.DateFormat.ISODate),

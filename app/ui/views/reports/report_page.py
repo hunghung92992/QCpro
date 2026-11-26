@@ -1,16 +1,14 @@
 # -*- coding: utf-8 -*-
-import os
 import datetime as dt
 import traceback
 
 from PySide6.QtCore import Qt, QRectF, QPointF, QDate, QSize
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFrame, QHeaderView,
-    QTableWidgetItem, QAbstractItemView, QFileDialog, QScrollArea, QLabel
+    QTableWidgetItem, QAbstractItemView, QFileDialog, QScrollArea
 )
 from PySide6.QtGui import QPainter, QColor, QPen, QFont, QBrush
 
-# --- FLUENT WIDGETS ---
 from qfluentwidgets import (
     PrimaryPushButton, PushButton, CalendarPicker, ComboBox,
     FluentIcon as FIF, CardWidget, TableWidget,
@@ -18,16 +16,15 @@ from qfluentwidgets import (
     InfoBar, SimpleCardWidget
 )
 
-# Thử import Service
+from app.core.database_orm import SessionLocal
+from sqlalchemy import text
+
 try:
     from app.services.report_service import ReportService
 except ImportError:
     ReportService = None
 
 
-# =============================================================================
-# CHARTS & COMPONENTS
-# =============================================================================
 class NativeBarChart(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -43,12 +40,12 @@ class NativeBarChart(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = self.rect()
 
         if not self.data_y:
-            painter.setPen(Qt.black)
-            painter.drawText(rect, Qt.AlignCenter, "Không có dữ liệu hiển thị")
+            painter.setPen(Qt.GlobalColor.black)
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "Không có dữ liệu hiển thị")
             return
 
         w, h = rect.width() - 60, rect.height() - 60
@@ -59,12 +56,11 @@ class NativeBarChart(QWidget):
         step_x = w / count
         bar_w = min(step_x * 0.6, 40)
 
-        # Trục hoành
-        painter.setPen(QPen(Qt.gray, 1))
-        painter.drawLine(40, rect.height() - 30, rect.width() - 20, rect.height() - 30)
+        painter.setPen(QPen(Qt.GlobalColor.gray, 1))
+        painter.drawLine(40, int(rect.height() - 30), int(rect.width() - 20), int(rect.height() - 30))
 
         painter.setBrush(QBrush(self.bar_color))
-        painter.setPen(Qt.NoPen)
+        painter.setPen(Qt.PenStyle.NoPen)
 
         for i, val in enumerate(self.data_y):
             bar_h = (val / max_val) * h
@@ -72,12 +68,11 @@ class NativeBarChart(QWidget):
             y_pos = rect.height() - 30 - bar_h
             painter.drawRect(QRectF(x_pos, y_pos, bar_w, bar_h))
 
-            # Label x
-            painter.setPen(Qt.black)
+            painter.setPen(Qt.GlobalColor.black)
             lbl = str(self.data_x[i])
             if len(lbl) > 5: lbl = lbl[-5:]
-            painter.drawText(QRectF(40 + i * step_x, rect.height() - 25, step_x, 20), Qt.AlignCenter, lbl)
-            painter.setPen(Qt.NoPen)
+            painter.drawText(QRectF(40 + i * step_x, rect.height() - 25, step_x, 20), Qt.AlignmentFlag.AlignCenter, lbl)
+            painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QBrush(self.bar_color))
 
 
@@ -96,12 +91,12 @@ class NativeDonutChart(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = self.rect()
 
         if not self.data or self.total == 0:
-            painter.setPen(Qt.black)
-            painter.drawText(rect, Qt.AlignCenter, "Chưa có dữ liệu")
+            painter.setPen(Qt.GlobalColor.black)
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "Chưa có dữ liệu")
             return
 
         size = min(rect.width(), rect.height() - 60)
@@ -112,22 +107,21 @@ class NativeDonutChart(QWidget):
             if v == 0: continue
             span = -(v / self.total) * 360 * 16
             painter.setBrush(QBrush(self.colors[i % 4]))
-            painter.setPen(Qt.NoPen)
+            painter.setPen(Qt.PenStyle.NoPen)
             painter.drawPie(int(cx - size * 0.4), int(cy - size * 0.4), int(size * 0.8), int(size * 0.8), int(angle),
                             int(span))
             angle += span
 
-        painter.setBrush(QBrush(Qt.white))
+        painter.setBrush(QBrush(Qt.GlobalColor.white))
         painter.drawEllipse(QPointF(cx, cy), size * 0.25, size * 0.25)
 
-        # Legend
         ly = cy + size * 0.4 + 20
         lx = 20
         painter.setFont(QFont("Segoe UI", 9))
         for i, (k, v) in enumerate(self.data.items()):
             painter.setBrush(QBrush(self.colors[i % 4]))
             painter.drawRect(int(lx), int(ly), 10, 10)
-            painter.setPen(Qt.black)
+            painter.setPen(Qt.GlobalColor.black)
             painter.drawText(int(lx + 15), int(ly + 9), f"{k} ({v})")
             lx += 80
 
@@ -160,22 +154,17 @@ class KPICard(CardWidget):
         self.val.setText(str(v))
 
 
-# =============================================================================
-# MAIN PAGE - Đã fix lỗi tham số khởi tạo
-# =============================================================================
-class ReportPage(QWidget):  # Tên class chuẩn để main_window gọi
+class ReportPage(QWidget):
     def __init__(self, parent=None, **kwargs):
         super().__init__(parent)
         self.setObjectName("ReportPage")
 
-        # 1. Layout chính
         self.main_layout = QVBoxLayout(self)
         self.main_layout.setContentsMargins(0, 0, 0, 0)
 
-        # 2. ScrollArea
         self.scroll = QScrollArea(self)
         self.scroll.setWidgetResizable(True)
-        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setStyleSheet("background: transparent;")
 
         self.content = QWidget()
@@ -183,13 +172,10 @@ class ReportPage(QWidget):  # Tên class chuẩn để main_window gọi
         self.scroll.setWidget(self.content)
         self.main_layout.addWidget(self.scroll)
 
-        # 3. Service
         self.service = ReportService() if ReportService else None
 
-        # 4. Init UI
         self._setup_content()
 
-        # 5. Load Initial Data
         try:
             self._load_departments()
             if self.service:
@@ -202,13 +188,11 @@ class ReportPage(QWidget):  # Tên class chuẩn để main_window gọi
         self.vbox.setContentsMargins(30, 20, 30, 40)
         self.vbox.setSpacing(20)
 
-        # Header
         title = TitleLabel("Báo cáo Tổng hợp", self.content)
         sub = CaptionLabel("Phân tích dữ liệu hệ thống Lab", self.content)
         self.vbox.addWidget(title)
         self.vbox.addWidget(sub)
 
-        # Filter Bar
         f_card = CardWidget(self.content)
         fh = QHBoxLayout(f_card)
 
@@ -227,21 +211,21 @@ class ReportPage(QWidget):  # Tên class chuẩn để main_window gọi
 
         btn_pdf = PushButton(FIF.PRINT, "Xuất PDF", self.content)
         btn_pdf.clicked.connect(self._export_pdf)
-        # [NEW M7] Nút xuất báo cáo Excel chuẩn ISO
+
         btn_excel = PushButton(FIF.DOWNLOAD, "Xuất Excel (ISO)", self.content)
         btn_excel.clicked.connect(self._export_excel_iso)
-        fh.addWidget(BodyLabel("Khoa:"))
+
+        fh.addWidget(BodyLabel("Khoa:", self.content))
         fh.addWidget(self.cb_dept)
-        fh.addWidget(BodyLabel("Từ:"))
+        fh.addWidget(BodyLabel("Từ:", self.content))
         fh.addWidget(self.d_start)
-        fh.addWidget(BodyLabel("Đến:"))
+        fh.addWidget(BodyLabel("Đến:", self.content))
         fh.addWidget(self.d_end)
         fh.addWidget(btn_run)
         fh.addWidget(btn_pdf)
-        fh.addWidget(btn_excel)  # Thêm nút Excel vào layout
+        fh.addWidget(btn_excel)
         self.vbox.addWidget(f_card)
 
-        # KPI Cards
         kpi_box = QHBoxLayout()
         self.kpi_iqc = KPICard(FIF.COMPLETED, "Tỷ lệ Đạt IQC", "0%", "#107c10", self.content)
         self.kpi_capa = KPICard(FIF.INFO, "Sự cố Mở", "0", "#d13438", self.content)
@@ -253,18 +237,17 @@ class ReportPage(QWidget):  # Tên class chuẩn để main_window gọi
         kpi_box.addWidget(self.kpi_dev)
         self.vbox.addLayout(kpi_box)
 
-        # Charts
         chart_layout = QHBoxLayout()
 
         c1 = SimpleCardWidget(self.content)
         v1 = QVBoxLayout(c1)
-        v1.addWidget(StrongBodyLabel("Xu hướng mẫu IQC"))
+        v1.addWidget(StrongBodyLabel("Xu hướng mẫu IQC", self.content))
         self.chart1 = NativeBarChart(self.content)
         v1.addWidget(self.chart1)
 
         c2 = SimpleCardWidget(self.content)
         v2 = QVBoxLayout(c2)
-        v2.addWidget(StrongBodyLabel("Tình trạng CAPA"))
+        v2.addWidget(StrongBodyLabel("Tình trạng CAPA", self.content))
         self.chart2 = NativeDonutChart(self.content)
         v2.addWidget(self.chart2)
 
@@ -272,13 +255,14 @@ class ReportPage(QWidget):  # Tên class chuẩn để main_window gọi
         chart_layout.addWidget(c2, 1)
         self.vbox.addLayout(chart_layout)
 
-        # Table
-        self.vbox.addWidget(StrongBodyLabel("Thống kê Chỉ số Chất lượng (ISO 15189)"))
+        self.vbox.addWidget(StrongBodyLabel("Thống kê Chỉ số Chất lượng", self.content))
         self.table = TableWidget(self.content)
         self.table.setColumnCount(7)
         self.table.setHorizontalHeaderLabels(["Xét nghiệm", "Level", "Số Mẫu (N)", "Mean", "SD", "CV (%)", "Số lỗi"])
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+
         self.table.setMinimumHeight(300)
         self.vbox.addWidget(self.table)
 
@@ -291,82 +275,104 @@ class ReportPage(QWidget):  # Tên class chuẩn để main_window gọi
     def _load_data(self):
         if not self.service: return
 
-        s = self.d_start.getDate().toString(Qt.ISODate)
-        e = self.d_end.getDate().toString(Qt.ISODate)
+        s = self.d_start.getDate().toString(Qt.DateFormat.ISODate)
+        e = self.d_end.getDate().toString(Qt.DateFormat.ISODate)
         dept = self.cb_dept.currentText()
 
         try:
-            # ==========================================
-            # 1. KPI Data (Giữ nguyên)
-            # ==========================================
             iqc = self.service.get_iqc_summary(s, e, dept)
-            capa = self.service.get_capa_summary(s, e)
-            eqa = self.service.get_eqa_summary(s, e)
             equip = self.service.get_equipment_summary()
 
             self.kpi_iqc.update_value(f"{iqc.get('rate', 0)}%")
-            self.kpi_capa.update_value(capa.get('open', 0))
-            self.kpi_eqa.update_value(f"{eqa.get('rate', 0)}%")
             self.kpi_dev.update_value(equip.get('maintenance', 0))
 
-            # ==========================================
-            # 2. Chart Data (Giữ nguyên)
-            # ==========================================
             trend = self.service.get_iqc_trend(s, e)
             if trend is not None and not trend.empty:
                 self.chart1.set_data(trend['date'].tolist(), trend['count'].tolist())
 
-            self.chart2.set_data({"Đóng": capa.get('closed', 0), "Mở": capa.get('open', 0)})
+            session = SessionLocal()
+            try:
+                sql_capa = text("""
+                    SELECT status, COUNT(*) 
+                    FROM audit_capas 
+                    WHERE date(ts_utc) BETWEEN :s AND :e 
+                    GROUP BY status
+                """)
+                capa_rows = session.execute(sql_capa, {"s": s, "e": e}).fetchall()
 
-            # ==========================================
-            # 3. Table Data [CẬP NHẬT M7 - THỐNG KÊ ISO]
-            # ==========================================
-            # Gọi hàm lấy thống kê thay vì lấy dữ liệu thô
+                capa_open = 0
+                capa_closed = 0
+                for r in capa_rows:
+                    st = r[0]
+                    cnt = r[1]
+                    if st in ["Đã đóng", "Closed"]:
+                        capa_closed += cnt
+                    else:
+                        capa_open += cnt
+
+                self.kpi_capa.update_value(str(capa_open))
+                self.chart2.set_data({"Đã đóng": capa_closed, "Đang xử lý": capa_open})
+
+                sql_eqa = text("""
+                    SELECT status, COUNT(*) 
+                    FROM eqa_tasks 
+                    WHERE date(created_at) BETWEEN :s AND :e 
+                    GROUP BY status
+                """)
+                eqa_rows = session.execute(sql_eqa, {"s": s, "e": e}).fetchall()
+
+                eqa_total = 0
+                eqa_done = 0
+                for r in eqa_rows:
+                    st = r[0]
+                    cnt = r[1]
+                    eqa_total += cnt
+                    if st in ["Đã nộp", "DONE"]:
+                        eqa_done += cnt
+
+                eqa_rate = round((eqa_done / eqa_total * 100), 1) if eqa_total > 0 else 0
+                self.kpi_eqa.update_value(f"{eqa_rate}%")
+
+            except Exception as db_ex:
+                print(f"Lỗi truy vấn DB trực tiếp: {db_ex}")
+            finally:
+                session.close()
+
             stats = self.service.get_monthly_statistics(s, e, dept)
 
             self.table.setRowCount(0)
             for i, r in enumerate(stats):
                 self.table.insertRow(i)
 
-                # Cột 0: Xét nghiệm
                 self.table.setItem(i, 0, QTableWidgetItem(str(r['test_code'])))
-
-                # Cột 1: Level
                 self.table.setItem(i, 1, QTableWidgetItem(str(r['level'])))
-
-                # Cột 2: Số lượng mẫu (N)
                 self.table.setItem(i, 2, QTableWidgetItem(str(r['N'])))
-
-                # Cột 3: Mean thực tế
                 self.table.setItem(i, 3, QTableWidgetItem(str(r['mean'])))
-
-                # Cột 4: SD thực tế
                 self.table.setItem(i, 4, QTableWidgetItem(str(r['sd'])))
 
-                # Cột 5: CV (%) - Tự động cảnh báo chữ Đỏ, In đậm nếu > 5.0%
                 cv_item = QTableWidgetItem(str(r['cv']))
                 if r['cv'] > 5.0:
-                    cv_item.setForeground(QColor("#d13438"))  # Mã màu đỏ của Fluent Design
-                    cv_item.setFont(QFont("Segoe UI", 9, QFont.Bold))
+                    cv_item.setForeground(QColor("#d13438"))
+                    # 🌟 Đã sửa lỗi gạch vàng Enum PySide6 🌟
+                    cv_item.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
                 self.table.setItem(i, 5, cv_item)
 
-                # Cột 6: Số lần vi phạm luật Westgard - Báo đỏ nếu có lỗi
                 err_item = QTableWidgetItem(str(r['errors']))
                 if r['errors'] > 0:
                     err_item.setForeground(QColor("#d13438"))
-                    err_item.setFont(QFont("Segoe UI", 9, QFont.Bold))
+                    err_item.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
                 self.table.setItem(i, 6, err_item)
 
         except Exception as ex:
             print(f"Data Load Error: {ex}")
-            traceback.print_exc()  # In chi tiết lỗi ra Terminal để dễ gỡ lỗi nếu có
+            traceback.print_exc()
 
     def _export_pdf(self):
         if not self.service: return
         path, _ = QFileDialog.getSaveFileName(self, "Lưu PDF", "Report.pdf", "PDF (*.pdf)")
         if path:
-            s = self.d_start.getDate().toString(Qt.ISODate)
-            e = self.d_end.getDate().toString(Qt.ISODate)
+            s = self.d_start.getDate().toString(Qt.DateFormat.ISODate)
+            e = self.d_end.getDate().toString(Qt.DateFormat.ISODate)
             data = self.service.get_iqc_details_raw(s, e, self.cb_dept.currentText())
             meta = {"date_from": s, "date_to": e, "department": self.cb_dept.currentText()}
 
@@ -376,29 +382,24 @@ class ReportPage(QWidget):  # Tên class chuẩn để main_window gọi
                 InfoBar.error("Lỗi", "Không thể tạo PDF", parent=self)
 
     def _export_excel_iso(self):
-        """Hành động khi bấm nút Xuất Excel."""
         if not self.service: return
 
-        # Mở hộp thoại chọn nơi lưu file
         default_name = f"IQC_ISO_{dt.datetime.now().strftime('%Y%m')}.xlsx"
         path, _ = QFileDialog.getSaveFileName(self, "Lưu báo cáo Excel", default_name, "Excel Files (*.xlsx)")
 
         if path:
-            s = self.d_start.getDate().toString(Qt.ISODate)
-            e = self.d_end.getDate().toString(Qt.ISODate)
+            s = self.d_start.getDate().toString(Qt.DateFormat.ISODate)
+            e = self.d_end.getDate().toString(Qt.DateFormat.ISODate)
             dept = self.cb_dept.currentText()
 
-            # Gọi service để xuất file
             success = self.service.export_monthly_iqc(dept, s, e, path)
 
             if success:
                 InfoBar.success("Thành công", f"Đã xuất báo cáo ISO tại:\n{path}", parent=self)
-                # Tùy chọn: Mở file luôn sau khi xuất (chỉ chạy trên Windows)
                 import os
                 os.startfile(path)
             else:
                 InfoBar.error("Lỗi", "Có lỗi xảy ra khi tạo file Excel.", parent=self)
 
 
-# Để tương thích với các cách gọi khác nhau
 ReportsPage = ReportPage
